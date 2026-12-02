@@ -520,6 +520,50 @@ SFC_MORPHO_CHANNEL_PREFIXES: list[str] = ["FSC", "SSC"]
 SFC_SPECTRAL_CHANNEL_PREFIXES: list[str] = ["UV", "V", "B", "YG", "R"]
 
 # ---------------------------------------------------------------------------
+# SFC PIPELINE — channel families for figures that group channels
+#
+# Every SFC channel belongs to one family: the scatter detectors (light
+# scattered by the particle, no fluorescence) or the laser that excites its
+# fluorescence detector. Used by plot_shap_feature_groups() (ADR-025) to sum
+# the model's attribution per family. Wavelengths: Cytek Aurora user's guide,
+# 5-laser configuration (UV 355, violet 405, blue 488, yellow-green 561,
+# red 640 nm).
+#
+# The keys of SFC_CHANNEL_FAMILY_BY_PREFIX are channel-name prefixes. A
+# fluorescence channel is recognised only when the whole name has the
+# "{prefix}{detector}-{A|H|W}" form (UV3-A, YG10-H), so a name that merely
+# starts with "R" or "B" is never mistaken for a channel.
+# ---------------------------------------------------------------------------
+SFC_SCATTER_FAMILY: str = "Scatter (FSC, SSC)"
+
+SFC_CHANNEL_FAMILY_BY_PREFIX: dict[str, str] = {
+    "FSC": SFC_SCATTER_FAMILY,
+    "SSC": SFC_SCATTER_FAMILY,
+    "UV": "UV laser (355 nm)",
+    "V": "Violet laser (405 nm)",
+    "B": "Blue laser (488 nm)",
+    "YG": "Yellow-green laser (561 nm)",
+    "R": "Red laser (640 nm)",
+}
+
+# Display order: scatter first, then the lasers by wavelength — the same order
+# as the columns of an SFC AnnData (SFC_CHANNELS_TO_KEEP).
+SFC_CHANNEL_FAMILY_ORDER: list[str] = list(dict.fromkeys(SFC_CHANNEL_FAMILY_BY_PREFIX.values()))
+
+# One hex color per family, the same as in the lab's SFC report figures
+# (mito-marker-lab, EXP-068 onwards), so a family keeps its color from one
+# report to the next. Mutate in place to change a color (same rule as
+# TEM_FEATURE_CATEGORY_COLORS).
+SFC_CHANNEL_FAMILY_COLORS: dict[str, str] = {
+    SFC_SCATTER_FAMILY: "#52514e",       # dark grey
+    "UV laser (355 nm)": "#6250d6",      # purple
+    "Violet laser (405 nm)": "#2a78d6",  # blue
+    "Blue laser (488 nm)": "#1baf7a",    # green
+    "Yellow-green laser (561 nm)": "#eda100",  # amber
+    "Red laser (640 nm)": "#e8414a",     # red
+}
+
+# ---------------------------------------------------------------------------
 # SFC PIPELINE — categorical .obs fields
 # ---------------------------------------------------------------------------
 

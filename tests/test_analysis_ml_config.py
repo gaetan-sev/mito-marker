@@ -18,6 +18,7 @@ Covers:
     - Raises ValueError on an unknown evaluation_strategy.
     - Raises ValueError on a bag_statistics entry that is not allowed.
     - Raises ValueError when test_size is out of (0, 1) range.
+    - shap_max_display: default 15, optional, int >= 1 (bool / float / str refused).
 
   configure_ml():
     - Happy path (classification + SingleMito + RandomForest + StandardCV)
@@ -612,3 +613,41 @@ class TestBagNClustersValidation:
         config["bag_statistics"] = []
         config["bag_n_clusters"] = 4
         _validate_ml_config(config)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Tests: shap_max_display (number of top features drawn in SHAP figures)
+# ---------------------------------------------------------------------------
+
+
+class TestShapMaxDisplay:
+    def test_default_is_fifteen(self):
+        from mito_marker.analysis.ml_config import DEFAULT_SHAP_MAX_DISPLAY
+
+        config = get_default_ml_config()
+        assert config["shap_max_display"] == DEFAULT_SHAP_MAX_DISPLAY == 15
+
+    def test_other_positive_int_passes(self):
+        config = get_default_ml_config()
+        config["shap_max_display"] = 25
+        _validate_ml_config(config)  # must not raise
+
+    def test_missing_key_passes(self):
+        """Configs written before the key existed must stay valid."""
+        config = get_default_ml_config()
+        del config["shap_max_display"]
+        _validate_ml_config(config)  # must not raise
+
+    @pytest.mark.parametrize("bad_value", [0, -3])
+    def test_below_one_raises_value_error(self, bad_value):
+        config = get_default_ml_config()
+        config["shap_max_display"] = bad_value
+        with pytest.raises(ValueError, match="shap_max_display"):
+            _validate_ml_config(config)
+
+    @pytest.mark.parametrize("bad_value", [15.0, "15", True, None])
+    def test_non_int_raises_type_error(self, bad_value):
+        config = get_default_ml_config()
+        config["shap_max_display"] = bad_value
+        with pytest.raises(TypeError, match="shap_max_display"):
+            _validate_ml_config(config)

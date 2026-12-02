@@ -1263,6 +1263,62 @@ chose the rule and the two alerts (2026-11-21).
 
 ---
 
+## ADR-025 — SHAP summed by group of features: net contribution per sample (grouped SHAP)
+
+**Date**: 2026-12-02
+**Status**: accepted
+
+**Context**: models are trained on many features (268 bag features from 67 SFC
+channels, 92 from 23 TEM measures). The SHAP beeswarm shows the top features
+only; its last row, "Sum of N other features", mixed features of every kind and
+could not be interpreted. The lab summed SHAP by laser family and by bag
+statistic by hand (mito-marker-lab, EXP-105 Figure F8, sum of |SHAP| per
+feature). Gaëtan asked for that summary to be drawn automatically with every
+SHAP beeswarm, for SFC (scatter + one family per laser) and TEM (Size, Shape,
+Intensity, Cristae Orientation), and for the "Sum of" row to be removed
+(2026-12-02). Correlated features of one family (16 UV channels, 4 size
+measures) can push in opposite directions, the model reading their difference:
+how to add them up is a methodological choice.
+
+**Decision**:
+- A group's score is its net contribution: for each explained sample, add the
+  SHAP values of the group's features with their sign, take the absolute value,
+  average over the samples. Shares divide by the sum over the groups. With one
+  SHAP array per class, the absolute contribution is averaged over the classes.
+  By SHAP additivity, the signed group contributions of a sample add up to
+  (prediction − baseline): nothing is counted twice.
+- Groups come from the controlled vocabulary: `TEM_FEATURE_SUBSETS` for TEM,
+  `SFC_CHANNEL_FAMILY_BY_PREFIX` for SFC, bag statistic from the
+  `{measure}__{statistic}` name; `cluster_k__fraction` → "Cluster composition";
+  anything else → "Other" (listed in the console). `feature_groups` imposes
+  custom groups.
+- The figure adds a reference bar: each group's share of the features. Rows:
+  all explained samples, then one per true class.
+- `run_ml_analysis()` draws it after the beeswarm (StandardCV and LOGO) and
+  returns the table as `results["shap_group_shares"]`. The bar charts, beeswarms
+  and waterfall draw the top `ml_config["shap_max_display"]` features (default
+  15), with no row summing the others.
+
+**Alternatives considered**:
+- Sum of |SHAP| per feature (EXP-105 F8): counts opposite pushes inside a group
+  as two contributions; inflates large families of correlated channels.
+  Rejected (Gaëtan, 2026-12-02).
+- Groups as players of a Shapley game (shap `PartitionExplainer`, one
+  explanation per grouping): exact group attributions, but a second, slower
+  explanation per grouping, and a different explainer from the one behind the
+  beeswarm. Not needed for a descriptive summary.
+
+**Consequences**:
+- Group shares are not directly comparable with EXP-105 F8 (sum of |SHAP|).
+- Random pushes cancel more inside large groups: when no group matters, small
+  groups sit a little above their reference and large groups below it. The
+  reading notes say so; only clear gaps should be read.
+- Like any SHAP summary, a share describes the model, not the biology: a group
+  can carry weight through its correlation with another group or with a
+  technical effect.
+
+---
+
 ## ADR-NNN — Template for future entries
 
 Copy and fill in for each new decision:

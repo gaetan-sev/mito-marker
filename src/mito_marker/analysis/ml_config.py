@@ -62,6 +62,12 @@ ALLOWED_BAG_FS_METHODS: List[str] = [
     "CorrFilter", "MIM", "CMI", "HighVariance", "PCALoadings"
 ]
 
+# Number of features drawn in the SHAP bar charts, beeswarms and waterfall when
+# ml_config["shap_max_display"] is not set. Only the top features (largest mean
+# |SHAP|) are drawn; the others are left out, not summed into an extra row. The
+# feature-group figure (plot_shap_feature_groups) always covers every feature.
+DEFAULT_SHAP_MAX_DISPLAY: int = 15
+
 # One-line description shown in the interactive menu for each model.
 _MODEL_DESCRIPTIONS: dict[str, str] = {
     "ElasticNet":   "linear model with L1+L2 regularization (fast, interpretable)",
@@ -206,7 +212,7 @@ def get_default_ml_config() -> dict:
           bag_sampling_mode, bag_max_overlap_fraction,
           model_name, model_params,
           evaluation_strategy, test_size, n_folds,
-          compute_shap, shap_waterfall_sample_index,
+          compute_shap, shap_waterfall_sample_index, shap_max_display,
           random_state
     """
     return {
@@ -258,6 +264,10 @@ def get_default_ml_config() -> dict:
         # SHAP
         "compute_shap":               True,
         "shap_waterfall_sample_index": 0,
+        # Number of top features (largest mean |SHAP|) drawn in the SHAP bar charts,
+        # beeswarms and waterfall. The other features are not drawn; the
+        # feature-group figure shown after the beeswarm covers all of them.
+        "shap_max_display":           DEFAULT_SHAP_MAX_DISPLAY,
         "shap_logo_min_fold_score":   None,
         # When True, plot one SHAP chart per class in addition to the global chart.
         # For multiclass models the global chart (mean |SHAP| across classes) is always
@@ -605,6 +615,11 @@ def configure_ml(anndata_object: anndata.AnnData) -> dict:
     print()
     print(f"   scale_features_in_fold: {scale_features_in_fold}")
     print(f"   compute_shap         : {compute_shap}")
+    if compute_shap and strategy != "MIL":
+        print(
+            f"   shap_max_display     : {DEFAULT_SHAP_MAX_DISPLAY} top features drawn "
+            "(change with config['shap_max_display'] = 25)"
+        )
     if strategy == "MIL":
         print("   Tip: use plot_mil_attention() and get_mil_attention_dataframe() for results.")
     else:
@@ -640,6 +655,7 @@ def configure_ml(anndata_object: anndata.AnnData) -> dict:
         "scale_features_in_fold":     scale_features_in_fold,
         "compute_shap":               compute_shap,
         "shap_waterfall_sample_index": 0,
+        "shap_max_display":           DEFAULT_SHAP_MAX_DISPLAY,   # not prompted — set manually after call
         "shap_logo_min_fold_score":   shap_logo_min_fold_score,
         "shap_per_class_plots":       shap_per_class_plots,
         "random_state":               random_state,
@@ -730,6 +746,19 @@ def _validate_ml_config(ml_config: dict) -> None:
         raise TypeError(
             f"ml_config['shap_per_class_plots'] must be a bool, "
             f"got {type(per_class_value).__name__}: {per_class_value!r}"
+        )
+
+    # shap_max_display is optional — int >= 1, defaults to DEFAULT_SHAP_MAX_DISPLAY.
+    # bool is refused explicitly because isinstance(True, int) is True in Python.
+    max_display_value = ml_config.get("shap_max_display", DEFAULT_SHAP_MAX_DISPLAY)
+    if isinstance(max_display_value, bool) or not isinstance(max_display_value, int):
+        raise TypeError(
+            f"ml_config['shap_max_display'] must be an int, "
+            f"got {type(max_display_value).__name__}: {max_display_value!r}"
+        )
+    if max_display_value < 1:
+        raise ValueError(
+            f"ml_config['shap_max_display'] must be >= 1, got {max_display_value!r}"
         )
 
     # shap_logo_min_fold_score is optional — float in (0, 1] or None.

@@ -238,6 +238,7 @@ mito-marker/
 │           ├── permutation_test.py        # run_permutation_test() — subject-level null distribution
 │           ├── clustering.py              # run_hdbscan(), compute_umap_on_bags(), profile_clusters()
 │           ├── shap_clustering.py         # cluster_shap_values(), plot_shap_cluster_heatmap()
+│           ├── shap_feature_groups.py     # plot_shap_feature_groups() — SHAP summed by family / bag statistic
 │           │
 │           ├── # ── REUSABLE CLUSTER MODELS (fit / predict) ────
 │           ├── feature_subset.py          # subset_by_obs_values(), subset_by_feature_values(), get_subset_history()
@@ -291,6 +292,7 @@ mito-marker/
 │   ├── test_analysis_ml_mil.py
 │   ├── test_analysis_clustering.py
 │   ├── test_analysis_shap_clustering.py
+│   ├── test_analysis_shap_feature_groups.py
 │   ├── test_analysis_channel_aggregation.py
 │   ├── test_analysis_channel_intensity_plot.py
 │   └── test_analysis_report.py
@@ -883,6 +885,8 @@ def run_ml_analysis(
 ```
 
 Full ML pipeline: bagging → model training → LOGO or standard cross-validation → SHAP explainability → confusion matrix / ROC curve (classification) or R²/MAE/RMSE (regression). Supports `task_type="classification"` or `task_type="regression"`.
+
+SHAP figures (`compute_shap=True`): bar chart, beeswarm and waterfall draw the top `ml_config["shap_max_display"]` features (default 15), with no row summing the others. After the beeswarm, `plot_shap_feature_groups()` shows how the model's attribution splits between families of measurement (TEM: Size, Shape, Intensity, Cristae Orientation; SFC: scatter and one family per laser) and, for bag features, between bag statistics, with one bar per true class and a reference bar (share of the features). Each group's score is its net contribution per sample (grouped SHAP, ADR-025). The table is returned as `results["shap_group_shares"]`.
 
 Models: Random Forest, XGBoost, SVM, Logistic Regression.
 

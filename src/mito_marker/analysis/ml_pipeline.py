@@ -87,8 +87,13 @@ from mito_marker.analysis.feature_selection import (
     get_selected_data_matrix,
 )
 from mito_marker.analysis.ml_bagging import create_bags
-from mito_marker.analysis.ml_config import _validate_ml_config, configure_ml
+from mito_marker.analysis.ml_config import (
+    DEFAULT_SHAP_MAX_DISPLAY,
+    _validate_ml_config,
+    configure_ml,
+)
 from mito_marker.analysis.selection import _ANALYSIS_CONFIG_KEY
+from mito_marker.analysis.shap_feature_groups import plot_shap_feature_groups
 
 # Key under which ML results are stored in .uns.
 _ML_RESULTS_KEY = "ml_results"
@@ -194,7 +199,8 @@ def run_ml_analysis(
       2. Extract data matrix and feature names.
       3. If strategy == "Bags": call create_bags() to aggregate rows.
       4. Evaluate with StandardCV or LOGO.
-      5. If compute_shap: compute SHAP values and produce plots.
+      5. If compute_shap: compute SHAP values and produce plots (bar chart, beeswarm,
+         feature-group figure, waterfall — top ml_config["shap_max_display"] features).
       6. Print QC block to console.
       7. Store results in .uns['ml_results'] and return.
 
@@ -424,6 +430,7 @@ def run_ml_analysis(
             "shap_values": None,
             "shap_explainer_type": None,
             "shap_feature_names": None,
+            "shap_group_shares": None,
         }
 
         results = {
@@ -492,6 +499,7 @@ def run_ml_analysis(
         "shap_values": None,
         "shap_explainer_type": None,
         "shap_feature_names": None,
+        "shap_group_shares": None,
     }
     # Derive class names from original string labels (used by both branches).
     # Regression has no class: an empty list keeps class labels out of the figures.
@@ -506,6 +514,7 @@ def run_ml_analysis(
             logo_importance = evaluation_results.get("logo_shap_importance")
             n_folds_used = evaluation_results.get("logo_shap_n_folds_used", 0)
             shap_per_class = ml_config.get("shap_per_class_plots", False)
+            shap_max_display = ml_config.get("shap_max_display", DEFAULT_SHAP_MAX_DISPLAY)
             logo_oof_shap = evaluation_results.get("logo_shap_oof_values")
             logo_oof_X = evaluation_results.get("logo_shap_oof_features")
             if logo_importance is not None:
@@ -530,6 +539,7 @@ def run_ml_analysis(
                     class_names=shap_class_names,
                     model_name=model_name,
                     target_obs_column=target_obs_column,
+                    max_display=shap_max_display,
                     show_per_class=shap_per_class,
                     species_label=species_label,
                 )
@@ -543,14 +553,34 @@ def run_ml_analysis(
                     class_names=shap_class_names,
                     model_name=model_name,
                     target_obs_column=target_obs_column,
+                    max_display=shap_max_display,
                     show_per_class=shap_per_class,
                     species_label=species_label,
                     task_type=task_type,
+                )
+            # Feature-group figure from the same OOF SHAP values: every feature,
+            # summed by family of measurement and by bag statistic (ADR-025).
+            logo_group_shares = None
+            if logo_oof_shap is not None:
+                species_prefix = f"{species_label} | " if species_label else ""
+                logo_group_shares = _plot_shap_group_figures(
+                    class_arrays=logo_oof_shap,
+                    feature_names=feature_names,
+                    sample_labels=evaluation_results.get("logo_shap_oof_conditions"),
+                    class_names=shap_class_names,
+                    task_type=task_type,
+                    show_per_class=shap_per_class,
+                    title_details=(
+                        f"{species_prefix}{model_name} | LOGO — {n_folds_used} folds | "
+                        f"Target: {target_obs_column} | "
+                        f"{logo_oof_shap[0].shape[0]} explained out-of-fold samples"
+                    ),
                 )
             shap_results = {
                 "shap_values":         logo_importance,
                 "shap_explainer_type": evaluation_results.get("logo_shap_explainer_type", "Unknown"),
                 "shap_feature_names":  feature_names,
+                "shap_group_shares":   logo_group_shares,
             }
         else:
             # StandardCV: fit a fresh model on an 80/20 split to produce SHAP
@@ -565,7 +595,7 @@ def run_ml_analysis(
             else:
                 shap_label_encoder = None
                 shap_encoded_labels = target_labels
-            X_tr, X_te, y_tr, _ = train_test_split(
+            X_tr, X_te, y_tr, y_te = train_test_split(
                 data_matrix,
                 shap_encoded_labels,
                 test_size=ml_config.get("test_size", 0.2),
@@ -587,6 +617,11 @@ def run_ml_analysis(
                 if shap_label_encoder is not None
                 else shap_class_names
             )
+            # True labels of the explained test rows, as original class names, for
+            # the "True class" rows of the feature-group figure.
+            shap_test_labels = (
+                shap_label_encoder.inverse_transform(y_te) if shap_label_encoder is not None else None
+            )
             shap_results = _run_shap(
                 model=shap_model,
                 model_name=model_name,
@@ -598,6 +633,7 @@ def run_ml_analysis(
                 evaluation_strategy=ml_config["evaluation_strategy"],
                 target_obs_column=target_obs_column,
                 species_label=species_label,
+                test_labels=shap_test_labels,
             )
 
     # ------------------------------------------------------------------
@@ -2168,7 +2204,7 @@ def _plot_logo_shap_bar(
     class_names: List[str],
     model_name: str,
     target_obs_column: str,
-    max_display: int = 15,
+    max_display: int = DEFAULT_SHAP_MAX_DISPLAY,
     show_per_class: bool = False,
     species_label: str = "",
 ) -> None:
@@ -2177,6 +2213,9 @@ def _plot_logo_shap_bar(
 
     Uses matplotlib directly (not shap.summary_plot) because the input is
     already aggregated — one importance value per feature per class.
+    Only the max_display most important features are drawn; the others are
+    left out (no "Sum of N other features" bar), so the chart shows the same
+    features as the beeswarm.
 
     For multiclass models a single global chart is produced first (mean |SHAP|
     across all classes) — this answers "which features matter most overall?".
@@ -2193,14 +2232,17 @@ def _plot_logo_shap_bar(
         class_names:         Class label strings, same order as averaged_importance.
         model_name:          Model name for the plot title.
         target_obs_column:   Prediction target column name for the plot title.
-        max_display:         Maximum number of features to display per chart.
+        max_display:         Number of top features drawn per chart.
         show_per_class:      When True, plot one additional chart per class after
                              the global chart (default False).
+        species_label:       Species line shown at the top of the title.
     """
     import matplotlib.pyplot as plt
 
     feature_names_array = np.array(feature_names)
     is_multiclass = len(averaged_importance) > 1
+    n_features = len(feature_names)
+    n_shown = min(max_display, n_features)
 
     print()
     print(f"  [SHAP-LOGO] Bar chart — relative importance of each feature ({n_folds_used} folds).")
@@ -2214,8 +2256,8 @@ def _plot_logo_shap_bar(
         "How to read",
         "0.20 = on average 20% of the model's total attribution. Unitless and without "
         "direction (see the beeswarm for the direction). Features sorted by decreasing "
-        f"importance; with more than {max_display} features, an extra bar at the bottom "
-        "sums the others.",
+        f"importance; only the top {n_shown} of {n_features} are drawn "
+        "(ml_config['shap_max_display']), the others are left out.",
     )
     if is_multiclass:
         per_class_text = (
@@ -2238,29 +2280,14 @@ def _plot_logo_shap_bar(
     def _draw_bar(importance_vector: np.ndarray, class_label: str) -> None:
         """Draw one horizontal bar chart for a single class importance vector."""
         sorted_indices = np.argsort(importance_vector)[::-1]
-        top_indices = sorted_indices[:max_display]
-        top_importance = importance_vector[top_indices]
-        top_names = feature_names_array[top_indices]
-
-        # If there are more features than max_display, add a "Sum of N other features" row
-        # at the bottom — matching shap.summary_plot convention.
-        n_remaining = len(importance_vector) - max_display
-        if n_remaining > 0:
-            remaining_sum = importance_vector[sorted_indices[max_display:]].sum()
-            top_importance = np.append(remaining_sum, top_importance[::-1])
-            top_names = np.append(f"Sum of {n_remaining} other features", top_names[::-1])
-        else:
-            # Reverse so highest bar appears at top of chart.
-            top_importance = top_importance[::-1]
-            top_names = top_names[::-1]
+        top_indices = sorted_indices[:n_shown]
+        # barh draws the first bar at the bottom: reverse so the most important
+        # feature is at the top of the chart.
+        top_importance = importance_vector[top_indices][::-1]
+        top_names = feature_names_array[top_indices][::-1]
 
         fig, ax = plt.subplots(figsize=(8, max(4, len(top_names) * 0.4 + 1)))
-        # Colour the "Sum" row differently so it is visually distinct.
-        bar_colors = [
-            "#aec7e8" if str(name).startswith("Sum of") else "#1f77b4"
-            for name in top_names
-        ]
-        ax.barh(top_names, top_importance, color=bar_colors)
+        ax.barh(top_names, top_importance, color="#1f77b4")
         ax.set_xlabel("Normalised mean |SHAP| (averaged across folds)")
         ax.set_xlim(left=0)
         ax.spines["top"].set_visible(False)
@@ -2268,7 +2295,8 @@ def _plot_logo_shap_bar(
 
         class_line = f"Class: {class_label}\n" if class_label else ""
         ax.set_title(
-            f"SHAP Feature Importance (LOGO)\n{class_line}{title_suffix}",
+            f"SHAP Feature Importance (LOGO) — {_top_features_text(n_shown, n_features)}\n"
+            f"{class_line}{title_suffix}",
             fontsize=9,
             pad=10,
         )
@@ -2294,30 +2322,43 @@ def _plot_logo_shap_bar(
         _draw_bar(averaged_importance[0], binary_label)
 
 
-def _draw_beeswarm_with_sum_row(
+def _top_features_text(n_shown: int, n_features: int) -> str:
+    """
+    Short title text saying how many features a SHAP chart draws.
+
+    Arguments:
+        n_shown:    Number of features drawn.
+        n_features: Total number of features of the model.
+
+    Returns:
+        "top 15 of 268 features" or "all 12 features".
+    """
+    if n_shown < n_features:
+        return f"top {n_shown} of {n_features} features"
+    return f"all {n_features} features"
+
+
+def _draw_shap_beeswarm(
     sv: np.ndarray,
     feature_df: pd.DataFrame,
     max_display: int,
     title: str,
 ) -> None:
     """
-    Draw a SHAP beeswarm plot with a guaranteed 'Sum of N other features' row at the bottom.
+    Draw a SHAP beeswarm plot of the max_display most important features.
 
-    When n_features > max_display, the top (max_display - 1) features are shown
-    (sorted by mean |SHAP| descending, highest at top) and the last row displays
-    the row-wise sum of the remaining SHAP values.  When all features fit within
-    max_display, the plot is drawn normally with no sum row (nothing to aggregate).
-
-    The sum row is forced to the bottom by passing the augmented array with the most
-    important feature at index 0 and the sum row as the last column, then calling
-    shap.summary_plot with sort=False, which renders index 0 at the top and the last
-    index at the bottom.
+    Features are ranked by mean |SHAP| (largest at the top). Only the top
+    max_display features are drawn; the others are left out, not summed into
+    an extra "Sum of N other features" row: that row mixed features of every
+    kind and could not be interpreted. The title says how many features are
+    drawn out of the total, and the feature-group figure shown after the
+    beeswarm covers every feature.
 
     Arguments:
         sv:          2-D SHAP array (n_samples, n_features).
         feature_df:  Original feature values (n_samples, n_features), used to colour
                      beeswarm dots (red = high value, blue = low value).
-        max_display: Maximum number of rows to render, including the sum row.
+        max_display: Number of top features to draw.
         title:       Figure suptitle.
     """
     import matplotlib.pyplot as plt
@@ -2329,56 +2370,17 @@ def _draw_beeswarm_with_sum_row(
         sv = sv[:, :, 1] if sv.shape[2] >= 2 else sv[:, :, 0]
 
     n_features = sv.shape[1]
+    n_shown = min(max_display, n_features)
 
-    if n_features <= max_display:
-        # Every feature fits — nothing left to aggregate.
-        plt.figure()
-        shap.summary_plot(sv, feature_df, max_display=max_display, show=False)
-        fig = plt.gcf()
-        for ax in fig.get_axes():
-            ax.set_title("")
-        fig.suptitle(title, fontsize=10)
-        plt.subplots_adjust(top=0.88)
-        plt.show()
-        return
-
-    # Rank all features by mean absolute SHAP value (descending).
-    mean_abs_shap = np.mean(np.abs(sv), axis=0)
-    sorted_descending = np.argsort(mean_abs_shap)[::-1]
-
-    n_show = max_display - 1          # slots for real features
-    top_idx = sorted_descending[:n_show]   # most important n_show features (descending)
-    rest_idx = sorted_descending[n_show:]  # features that will be aggregated
-    n_rest = len(rest_idx)
-    sum_col_name = f"Sum of {n_rest} other features"
-
-    # With sort=False, shap.summary_plot renders array column 0 at the TOP and the
-    # last column at the BOTTOM.
-    # Desired display order: top = most important feature, bottom = sum row.
-    # → array order (index 0 first): [most_important, ..., least_shown, sum]
-    sv_sum = sv[:, rest_idx].sum(axis=1, keepdims=True)  # (n_samples, 1)
-    sv_display = np.concatenate([sv[:, top_idx], sv_sum], axis=1)
-
-    feat_sum_values = feature_df.iloc[:, rest_idx].sum(axis=1).values
-    top_cols = [feature_df.columns[i] for i in top_idx]
-    feat_display = pd.DataFrame(
-        np.column_stack([feature_df.iloc[:, top_idx].values, feat_sum_values]),
-        columns=top_cols + [sum_col_name],
-    )
-
+    # shap.summary_plot (legacy beeswarm) ranks features by mean |SHAP| and draws
+    # only the top max_display of them, without any summary row.
     plt.figure()
-    shap.summary_plot(
-        sv_display,
-        feat_display,
-        max_display=n_show + 1,
-        sort=False,   # preserve our pre-sorted order so the sum row stays at the bottom
-        show=False,
-    )
+    shap.summary_plot(sv, feature_df, max_display=n_shown, show=False)
     fig = plt.gcf()
     for ax in fig.get_axes():
         ax.set_title("")
-    fig.suptitle(title, fontsize=10)
-    plt.subplots_adjust(top=0.88)
+    fig.suptitle(f"{title}\n{_top_features_text(n_shown, n_features).capitalize()} (by mean |SHAP|)", fontsize=10)
+    plt.subplots_adjust(top=0.86)
     plt.show()
 
 
@@ -2390,7 +2392,7 @@ def _draw_logo_shap_beeswarm(
     class_names: Optional[List[str]],
     model_name: str,
     target_obs_column: str,
-    max_display: int = 15,
+    max_display: int = DEFAULT_SHAP_MAX_DISPLAY,
     show_per_class: bool = False,
     species_label: str = "",
     task_type: str = "classification",
@@ -2400,8 +2402,8 @@ def _draw_logo_shap_beeswarm(
 
     Each dot is one out-of-fold test sample (one observation left out per fold).
     SHAP values are scale-normalised per fold so all folds contribute equally.
-    The last row ('Sum of N other features') is rendered automatically by
-    shap.summary_plot when the feature count exceeds max_display.
+    Only the max_display most important features are drawn (no row summing
+    the others).
 
     For multiclass models a single global beeswarm is produced first (mean SHAP
     across all classes, per sample per feature) so dot colour and position reflect
@@ -2418,7 +2420,7 @@ def _draw_logo_shap_beeswarm(
         class_names:       Class label strings in model class order.
         model_name:        Model name shown in the plot title.
         target_obs_column: Prediction target column name shown in the plot title.
-        max_display:       Max features shown per chart; remaining are summed.
+        max_display:       Number of top features drawn per chart.
         show_per_class:    When True, plot one additional beeswarm per class after
                            the global beeswarm (default False).
         species_label:     Species line shown at the top of the title.
@@ -2452,9 +2454,10 @@ def _draw_logo_shap_beeswarm(
     _print_labelled_paragraph(
         "Rows",
         "sorted by mean |SHAP| over all dots; folds with more explained samples carry "
-        "more dots, so the order can differ slightly from the bar chart. With more "
-        f"than {max_display} features, the last row sums all features beyond the top "
-        f"{max_display - 1}.",
+        "more dots, so the order can differ slightly from the bar chart. Only the top "
+        f"{min(max_display, len(feature_names))} of {len(feature_names)} features are drawn "
+        "(ml_config['shap_max_display']); the feature-group figure that follows covers "
+        "all of them.",
     )
     if is_multiclass:
         _print_labelled_paragraph(
@@ -2467,7 +2470,7 @@ def _draw_logo_shap_beeswarm(
         # Global beeswarm: mean signed SHAP across all classes per sample.
         # Dot position = average influence direction; colour = feature value.
         all_class_labels = ", ".join(class_names) if class_names else "all classes"
-        _draw_beeswarm_with_sum_row(
+        _draw_shap_beeswarm(
             np.mean(np.stack(oof_shap), axis=0),
             feature_df, max_display,
             f"SHAP Beeswarm — Global (mean across: {all_class_labels})\n{title_prefix}",
@@ -2481,12 +2484,12 @@ def _draw_logo_shap_beeswarm(
                 if class_names and class_index < len(class_names)
                 else f"Class {class_index}"
             )
-            _draw_beeswarm_with_sum_row(
+            _draw_shap_beeswarm(
                 class_sv, feature_df, max_display,
                 f"SHAP Beeswarm — Target class: {class_label}\n{title_prefix}",
             )
     elif task_type == "regression":
-        _draw_beeswarm_with_sum_row(
+        _draw_shap_beeswarm(
             oof_shap[0], feature_df, max_display,
             f"Predicted: {target_obs_column}\n{title_prefix}",
         )
@@ -2504,10 +2507,163 @@ def _draw_logo_shap_beeswarm(
             f"Positive SHAP => predicts {binary_class_label} | "
             f"Negative SHAP => predicts {binary_class_other_label}."
         )
-        _draw_beeswarm_with_sum_row(
+        _draw_shap_beeswarm(
             oof_shap[0], feature_df, max_display,
             f"Class: {binary_class_label}\n{title_prefix}",
         )
+
+
+def _plot_shap_group_figures(
+    class_arrays: List[np.ndarray],
+    feature_names: List[str],
+    sample_labels: Optional[np.ndarray],
+    class_names: List[str],
+    task_type: str,
+    show_per_class: bool,
+    title_details: str,
+) -> pd.DataFrame:
+    """
+    Draw the feature-group figure(s) shown after the beeswarm; return the shares.
+
+    Binary classification: one figure, for the SHAP values of the positive
+    class. Regression: one figure, without true-class rows. Multiclass: one
+    global figure (absolute group contributions averaged over the classes),
+    then one figure per class when show_per_class is True.
+
+    Arguments:
+        class_arrays:   List of 2D SHAP arrays (n_samples, n_features), one per
+                        explained output (length 1 for binary / regression).
+        feature_names:  Feature names, in column order.
+        sample_labels:  True label of each explained sample, or None.
+        class_names:    Class label strings in model class order.
+        task_type:      "classification" or "regression".
+        show_per_class: Also draw one figure per class (multiclass only).
+        title_details:  Model / evaluation / target line of the title.
+
+    Returns:
+        Concatenated shares tables of plot_shap_feature_groups().
+    """
+    labels = sample_labels if task_type == "classification" else None
+    shares_tables: List[pd.DataFrame] = []
+    if len(class_arrays) > 1:
+        all_class_labels = ", ".join(class_names) if class_names else "all classes"
+        shares_tables.append(plot_shap_feature_groups(
+            class_arrays, feature_names, labels,
+            explained_output=f"Global (mean across: {all_class_labels})",
+            title_details=title_details,
+        ))
+        if show_per_class:
+            for class_index, class_array in enumerate(class_arrays):
+                class_label = (
+                    class_names[class_index] if class_index < len(class_names) else f"Class {class_index}"
+                )
+                shares_tables.append(plot_shap_feature_groups(
+                    class_array, feature_names, labels,
+                    explained_output=f"Target class: {class_label}",
+                    title_details=title_details,
+                ))
+    elif task_type == "regression":
+        shares_tables.append(plot_shap_feature_groups(
+            class_arrays[0], feature_names, None,
+            explained_output="Predicted value",
+            title_details=title_details,
+        ))
+    else:
+        positive_class = class_names[1] if len(class_names) > 1 else "class 1"
+        shares_tables.append(plot_shap_feature_groups(
+            class_arrays[0], feature_names, labels,
+            explained_output=f"Class: {positive_class} (SHAP values explain the output for this class)",
+            title_details=title_details,
+        ))
+    return pd.concat(shares_tables, ignore_index=True)
+
+
+def _draw_shap_waterfall(
+    sample_shap_values: np.ndarray,
+    base_value: float,
+    sample_feature_values: np.ndarray,
+    feature_names: List[str],
+    max_display: int,
+    title: str,
+) -> None:
+    """
+    Draw a SHAP waterfall for one sample, limited to its top features.
+
+    A waterfall starts at the model's average output E[f(X)] and adds each
+    feature's SHAP value in turn, from the smallest |SHAP| drawn (bottom) to the
+    largest (top), towards this sample's output f(x). Only the max_display
+    features with the largest |SHAP| for this sample are drawn. shap.plots.waterfall
+    would add a row "N other features" summing the rest, which mixes unrelated
+    features; here the sum of the features not drawn is written under the chart
+    instead, so the gap between the top bar and f(x) stays explained.
+
+    Arguments:
+        sample_shap_values:    1D SHAP values of the sample (n_features,).
+        base_value:            Expected model output E[f(X)] of the explainer.
+        sample_feature_values: 1D feature values of the sample (n_features,).
+        feature_names:         Feature names, in column order.
+        max_display:           Number of top features to draw.
+        title:                 Figure title.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    n_features = len(sample_shap_values)
+    n_shown = min(max_display, n_features)
+    order_by_size = np.argsort(np.abs(sample_shap_values))[::-1]
+    shown_indices = order_by_size[:n_shown]
+    hidden_sum = float(sample_shap_values[order_by_size[n_shown:]].sum())
+    model_output = base_value + float(sample_shap_values.sum())
+
+    figure, axis = plt.subplots(figsize=(8.5, max(4.0, 0.42 * n_shown + 2.0)))
+    # Bottom row = smallest |SHAP| drawn; each bar starts where the one below ended.
+    running_output = base_value
+    path_values = [base_value, model_output]
+    tick_labels = []
+    for row, feature_index in enumerate(shown_indices[::-1]):
+        value = float(sample_shap_values[feature_index])
+        axis.barh(
+            row, value, left=running_output, height=0.65,
+            color="#ff0051" if value > 0 else "#008bfb",
+        )
+        axis.annotate(
+            f"{value:+.3g}", (running_output + value, row),
+            xytext=(3 if value >= 0 else -3, 0), textcoords="offset points",
+            ha="left" if value >= 0 else "right", va="center", fontsize=8,
+        )
+        running_output += value
+        path_values.append(running_output)
+        tick_labels.append(f"{feature_names[feature_index]} = {sample_feature_values[feature_index]:.3g}")
+
+    axis.axvline(base_value, color="#888888", linestyle=":", linewidth=1)
+    axis.axvline(model_output, color="#333333", linestyle="--", linewidth=1)
+    axis.set_yticks(range(n_shown))
+    axis.set_yticklabels(tick_labels, fontsize=8)
+    value_span = max(path_values) - min(path_values) or 1.0
+    axis.set_xlim(min(path_values) - 0.15 * value_span, max(path_values) + 0.15 * value_span)
+    axis.set_xlabel("Model output (each bar adds one feature's SHAP value)")
+    axis.spines["top"].set_visible(False)
+    axis.spines["right"].set_visible(False)
+    axis.legend(
+        handles=[
+            Line2D([], [], color="#888888", linestyle=":", label=f"E[f(X)] = {base_value:.3f} (average output)"),
+            Line2D([], [], color="#333333", linestyle="--", label=f"f(x) = {model_output:.3f} (this sample)"),
+        ],
+        loc="lower right", fontsize=8, frameon=False,
+    )
+    axis.set_title(
+        f"{title}\n{_top_features_text(n_shown, n_features).capitalize()} (by |SHAP| for this sample)",
+        fontsize=9,
+    )
+    if n_shown < n_features:
+        figure.text(
+            0.01, 0.01,
+            f"Not drawn: the other {n_features - n_shown} features add {hidden_sum:+.3g} together "
+            "— the gap between the end of the top bar and f(x).",
+            fontsize=8, color="#333333", ha="left", va="bottom",
+        )
+    plt.tight_layout(rect=(0, 0.04, 1, 1))
+    plt.show()
 
 
 # ---------------------------------------------------------------------------
@@ -2526,9 +2682,13 @@ def _run_shap(
     evaluation_strategy: str = "",
     target_obs_column: str = "",
     species_label: str = "",
+    test_labels: Optional[np.ndarray] = None,
 ) -> dict:
     """
-    Compute SHAP values and produce summary and waterfall plots.
+    Compute SHAP values and produce bar, beeswarm, feature-group and waterfall plots.
+
+    Every chart draws the top ml_config["shap_max_display"] features only (no
+    row summing the others); the feature-group figure covers every feature.
 
     Explainer routing:
       TreeExplainer   → RandomForest, XGBoost, ExtraTrees, GradientBoosting (exact, fast)
@@ -2551,9 +2711,14 @@ def _run_shap(
         target_obs_column:   Name of the .obs column used as the prediction target,
                              shown in the plot title so the reader knows which
                              biological outcome the SHAP values explain.
+        species_label:       Species line shown at the top of the titles.
+        test_labels:         Optional true label of each X_test row (original class
+                             names, classification only). Adds one "True class" row
+                             per class to the feature-group figure.
 
     Returns:
-        dict with keys: shap_values, shap_explainer_type, shap_feature_names.
+        dict with keys: shap_values, shap_explainer_type, shap_feature_names,
+        shap_group_shares (DataFrame of plot_shap_feature_groups()).
     """
     try:
         import shap
@@ -2567,6 +2732,7 @@ def _run_shap(
     task_type = ml_config["task_type"]
     waterfall_index = ml_config.get("shap_waterfall_sample_index", 0)
     shap_per_class_plots = ml_config.get("shap_per_class_plots", False)
+    max_display = ml_config.get("shap_max_display", DEFAULT_SHAP_MAX_DISPLAY)
 
     explainer_type = _get_shap_explainer_type(model_name)
     _print_shap_method_block(
@@ -2593,7 +2759,10 @@ def _run_shap(
         print("  [SHAP] KernelExplainer is slow — this may take a moment …")
         explainer = shap.KernelExplainer(model.predict_proba if task_type == "classification" else model.predict, background)
         # train_test_split has already shuffled X_test, so its first rows are a random draw.
-        X_test = X_test[: min(_STANDARD_CV_KERNEL_SHAP_MAX_TEST_SAMPLES, X_test.shape[0])]
+        n_explained = min(_STANDARD_CV_KERNEL_SHAP_MAX_TEST_SAMPLES, X_test.shape[0])
+        X_test = X_test[:n_explained]
+        if test_labels is not None:
+            test_labels = test_labels[:n_explained]
 
     shap_values = explainer.shap_values(X_test)
 
@@ -2630,7 +2799,9 @@ def _run_shap(
 
     species_prefix = f"{species_label}\n" if species_label else ""
     shap_title_prefix = f"{species_prefix}{model_name} | {evaluation_strategy} | Target: {target_obs_column}"
-    SHAP_MAX_DISPLAY = 15
+    n_features = len(feature_names)
+    n_shown = min(max_display, n_features)
+    top_features_line = f"{_top_features_text(n_shown, n_features).capitalize()} (by mean |SHAP|)"
 
     # Determine the named positive/target class once so every plot can use it.
     # For binary classification this is class index 1 (the "positive" class).
@@ -2652,8 +2823,8 @@ def _run_shap(
     _print_labelled_paragraph(
         "How to read",
         "average size of the feature's effect on the output, without direction. "
-        "Features sorted by decreasing importance; with more than "
-        f"{SHAP_MAX_DISPLAY} features, the last bar sums the others.",
+        f"Features sorted by decreasing importance; only the top {n_shown} of {n_features} "
+        "are drawn (ml_config['shap_max_display']), the others are left out.",
     )
     print(f"  [SHAP] Beeswarm — one dot per explained test sample ({X_test.shape[0]} samples).")
     _print_labelled_paragraph(
@@ -2680,7 +2851,7 @@ def _run_shap(
         shap_matrix,
         feature_array,
         plot_type="bar",
-        max_display=SHAP_MAX_DISPLAY,
+        max_display=n_shown,
         class_names=class_names if is_multiclass else None,
         show=False,
     )
@@ -2707,7 +2878,7 @@ def _run_shap(
         bar_title_line1 = f"SHAP Feature Importance — Target class: {binary_class_label}"
     else:
         bar_title_line1 = "SHAP Feature Importance"
-    bar_fig.suptitle(f"{bar_title_line1}\n{shap_title_prefix}", fontsize=10)
+    bar_fig.suptitle(f"{bar_title_line1}\n{shap_title_prefix}\n{top_features_line}", fontsize=10)
     plt.subplots_adjust(top=0.88)
     plt.show()
 
@@ -2732,14 +2903,15 @@ def _run_shap(
                 class_sv,
                 feature_array,
                 plot_type="bar",
-                max_display=SHAP_MAX_DISPLAY,
+                max_display=n_shown,
                 show=False,
             )
             per_class_bar_fig = plt.gcf()
             for ax in per_class_bar_fig.get_axes():
                 ax.set_title("")
             per_class_bar_fig.suptitle(
-                f"SHAP Feature Importance — Class: {class_label}\n{shap_title_prefix}",
+                f"SHAP Feature Importance — Class: {class_label}\n{shap_title_prefix}\n"
+                f"{top_features_line}",
                 fontsize=10,
             )
             plt.subplots_adjust(top=0.88)
@@ -2756,8 +2928,7 @@ def _run_shap(
     #               with the class name embedded in the title.
     # The High→Low feature-value colorbar on the right is rendered by SHAP
     # automatically when plot_type="dot" (the default for 2-D shap_values).
-    # SHAP also adds the "Sum of N other features" row automatically when
-    # the number of features exceeds SHAP_MAX_DISPLAY.
+    # Only the top max_display features are drawn (_draw_shap_beeswarm).
 
     if is_multiclass:
         # Global beeswarm (mean SHAP across all classes) — always shown.
@@ -2766,8 +2937,8 @@ def _run_shap(
             if isinstance(shap_matrix, list)
             else np.mean(shap_matrix, axis=2)
         )
-        _draw_beeswarm_with_sum_row(
-            global_sv, feature_array, SHAP_MAX_DISPLAY,
+        _draw_shap_beeswarm(
+            global_sv, feature_array, max_display,
             f"SHAP Beeswarm — Global (mean across all classes)\n{shap_title_prefix}",
         )
         # Per-class beeswarms: always shown for multiclass so each class's
@@ -2786,8 +2957,8 @@ def _run_shap(
                 if isinstance(shap_matrix, list)
                 else shap_matrix[:, :, class_index]
             )
-            _draw_beeswarm_with_sum_row(
-                class_shap_values, feature_array, SHAP_MAX_DISPLAY,
+            _draw_shap_beeswarm(
+                class_shap_values, feature_array, max_display,
                 f"SHAP Beeswarm — Target class: {class_label}\n{shap_title_prefix}",
             )
     else:
@@ -2796,24 +2967,50 @@ def _run_shap(
         title_line1 = "SHAP Feature Importance"
         if binary_class_label:
             title_line1 += f" — Target class: {binary_class_label}"
-        _draw_beeswarm_with_sum_row(
-            shap_matrix, feature_array, SHAP_MAX_DISPLAY,
+        _draw_shap_beeswarm(
+            shap_matrix, feature_array, max_display,
             f"{title_line1}\n{shap_title_prefix}",
         )
 
-    # Waterfall plot for one sample.
+    # ---------------------------------------------------------------
+    # Feature-group figure — every feature, summed by family of measurement
+    # and by bag statistic (grouped SHAP, ADR-025).
+    # ---------------------------------------------------------------
+    if is_multiclass:
+        group_class_arrays = (
+            [np.asarray(class_array) for class_array in shap_matrix]
+            if isinstance(shap_matrix, list)
+            else [shap_matrix[:, :, class_index] for class_index in range(shap_matrix.shape[2])]
+        )
+    else:
+        single_output_matrix = np.asarray(shap_matrix)
+        if single_output_matrix.ndim == 3:
+            # Same rule as _draw_shap_beeswarm: keep the class-1 slice.
+            single_output_matrix = single_output_matrix[:, :, min(1, single_output_matrix.shape[2] - 1)]
+        group_class_arrays = [single_output_matrix]
+    shap_group_shares = _plot_shap_group_figures(
+        class_arrays=group_class_arrays,
+        feature_names=feature_names,
+        sample_labels=test_labels,
+        class_names=class_names or [],
+        task_type=task_type,
+        show_per_class=shap_per_class_plots,
+        title_details=f"{shap_title_prefix} | {X_test.shape[0]} explained test samples",
+    )
+
+    # Waterfall plot for one sample (single-output models only).
     if waterfall_index is not None and waterfall_index < X_test.shape[0]:
-        try:
-            explanation = shap.Explanation(
-                values=shap_matrix[waterfall_index],
-                base_values=explainer.expected_value[1]
-                if isinstance(explainer.expected_value, (list, np.ndarray))
-                else explainer.expected_value,
-                data=X_test[waterfall_index],
-                feature_names=feature_names,
+        if is_multiclass:
+            print()
+            print(
+                "  [SHAP] Waterfall skipped: a multiclass model has one output per class "
+                "(see the per-class beeswarms)."
             )
-            plt.figure()
-            shap.plots.waterfall(explanation, max_display=15, show=False)
+        else:
+            # expected_value is a scalar, or one value per class for classifiers
+            # explained on predict_proba: take the class-1 value, as for the SHAP matrix.
+            expected_values = np.atleast_1d(np.asarray(explainer.expected_value, dtype=float))
+            base_value = float(expected_values[1] if expected_values.size > 1 else expected_values[0])
             print()
             print(f"  [SHAP] Interpreting the Waterfall plot (sample index {waterfall_index}):")
             print("    - Each bar represents one feature's contribution for this specific sample.")
@@ -2825,24 +3022,29 @@ def _run_shap(
                 print(f"      higher value of '{target_obs_column}').")
                 print("    - Blue bars push the model output LOWER (toward the negative class /")
                 print(f"      lower value of '{target_obs_column}').")
-            print("    - E[f(x)] is the baseline: average model output over the background data.")
-            print("    - f(x) is the model output for this sample = E[f(x)] + sum of the bars.")
+            print("    - E[f(X)] is the baseline: average model output over the background data.")
+            print("    - f(x) is the model output for this sample = E[f(X)] + sum of all SHAP values.")
+            print(
+                f"    - Only the top {min(max_display, n_features)} features of this sample "
+                "(largest |SHAP|) are drawn; the sum of the others is written under the chart."
+            )
             waterfall_title_line1 = f"SHAP Waterfall — sample index {waterfall_index}"
             if binary_class_label:
                 waterfall_title_line1 += f" | Target class: {binary_class_label}"
-            plt.title(
-                f"{waterfall_title_line1}\n{shap_title_prefix}"
+            _draw_shap_waterfall(
+                sample_shap_values=group_class_arrays[0][waterfall_index],
+                base_value=base_value,
+                sample_feature_values=np.asarray(X_test[waterfall_index], dtype=float),
+                feature_names=feature_names,
+                max_display=max_display,
+                title=f"{waterfall_title_line1}\n{shap_title_prefix}",
             )
-            plt.tight_layout()
-            plt.show()
-        except Exception:
-            # Waterfall is optional; don't crash if the explainer format differs.
-            pass
 
     return {
         "shap_values":        shap_matrix,
         "shap_explainer_type": explainer_type,
         "shap_feature_names": feature_names,
+        "shap_group_shares":  shap_group_shares,
     }
 
 

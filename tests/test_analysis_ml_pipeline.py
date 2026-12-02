@@ -30,6 +30,11 @@ Covers:
     - LOGO + KernelExplainer explains a reproducible random draw of each
       left-out fold (_sample_shap_evaluation_rows), not its first rows.
     - The console explains each SHAP figure (method, output, sign, samples).
+    - Beeswarm, LOGO bar chart and waterfall draw the top max_display features
+      only, with no "Sum of N other features" / "other features" row.
+    - ml_config["shap_max_display"] sets that number in run_ml_analysis().
+    - run_ml_analysis() returns the feature-group shares (StandardCV and LOGO),
+      with one "True class" row per class.
 
   run_feature_subset_challenge():
     - Returns a DataFrame with one row per subset.
@@ -70,7 +75,10 @@ from mito_marker.analysis.ml_pipeline import (
     _build_fold_shap_explainer,
     _build_model,
     _describe_logo_shap_samples,
+    _draw_shap_beeswarm,
+    _draw_shap_waterfall,
     _normalize_shap_to_importance,
+    _plot_logo_shap_bar,
     _print_shap_method_block,
     _sample_shap_evaluation_rows,
     _select_bag_features_pipeline,
@@ -1356,3 +1364,145 @@ class TestLavoEvaluation:
         results = run_ml_analysis(lavo_anndata, ml_config=config)
 
         assert results.get("logo_group_by_column") == "age"
+
+
+# ---------------------------------------------------------------------------
+# Tests: SHAP figures draw the top features only, plus the feature-group shares
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def figures_kept_open(monkeypatch):
+    """Make plt.show a no-op so the last figure can be inspected; close all afterwards."""
+    import matplotlib.pyplot as plt
+
+    shown_figures = []
+    monkeypatch.setattr(plt, "show", lambda *args, **kwargs: shown_figures.append(plt.gcf()))
+    yield shown_figures
+    plt.close("all")
+
+
+class TestShapTopFeaturesDisplay:
+    def test_beeswarm_draws_top_n_without_sum_row(self, figures_kept_open):
+        pytest.importorskip("shap")
+        rng = np.random.default_rng(0)
+        n_features = 30
+        # Feature j has |SHAP| = j + 1 exactly (random sign): the top 15 are features 15..29.
+        shap_values = rng.choice([-1.0, 1.0], size=(60, n_features)) * (np.arange(n_features) + 1)
+        feature_values = pd.DataFrame(
+            rng.normal(size=(60, n_features)), columns=[f"F{j}" for j in range(n_features)]
+        )
+
+        _draw_shap_beeswarm(shap_values, feature_values, 15, "Test beeswarm")
+
+        figure = figures_kept_open[-1]
+        labels = [label.get_text() for label in figure.axes[0].get_yticklabels()]
+        assert len(labels) == 15
+        assert not any("Sum of" in label for label in labels)
+        assert set(labels) == {f"F{j}" for j in range(15, 30)}
+        assert "Top 15 of 30 features" in figure.get_suptitle()
+
+    def test_beeswarm_with_fewer_features_than_max_display(self, figures_kept_open):
+        pytest.importorskip("shap")
+        rng = np.random.default_rng(1)
+        feature_values = pd.DataFrame(rng.normal(size=(20, 6)), columns=[f"F{j}" for j in range(6)])
+
+        _draw_shap_beeswarm(rng.normal(size=(20, 6)), feature_values, 15, "Test beeswarm")
+
+        figure = figures_kept_open[-1]
+        assert len(figure.axes[0].get_yticklabels()) == 6
+        assert "All 6 features" in figure.get_suptitle()
+
+    def test_logo_bar_draws_top_n_without_sum_bar(self, figures_kept_open):
+        importance = np.linspace(0.01, 0.2, 20)
+        names = [f"F{j}" for j in range(20)]
+
+        _plot_logo_shap_bar(
+            averaged_importance=[importance], feature_names=names, n_folds_used=3,
+            class_names=["Old", "Young"], model_name="RandomForest",
+            target_obs_column="age_group", max_display=5,
+        )
+
+        axis = figures_kept_open[-1].axes[0]
+        labels = [label.get_text() for label in axis.get_yticklabels()]
+        assert len(axis.patches) == 5
+        assert not any("Sum of" in label for label in labels)
+        # barh draws bottom to top: the most important feature is the last label.
+        assert labels[-1] == "F19"
+        assert "top 5 of 20 features" in axis.get_title()
+
+    def test_waterfall_draws_top_n_and_reports_the_rest(self, figures_kept_open):
+        shap_values = np.array([0.5, -0.4, 0.3, 0.02, -0.01, 0.01])
+        names = [f"F{j}" for j in range(6)]
+
+        _draw_shap_waterfall(
+            sample_shap_values=shap_values, base_value=0.2,
+            sample_feature_values=np.arange(6, dtype=float), feature_names=names,
+            max_display=3, title="Test waterfall",
+        )
+
+        figure = figures_kept_open[-1]
+        labels = [label.get_text() for label in figure.axes[0].get_yticklabels()]
+        assert len(labels) == 3
+        assert not any("other features" in label for label in labels)
+        assert {label.split(" = ")[0] for label in labels} == {"F0", "F1", "F2"}
+        footnote = " ".join(text.get_text() for text in figure.texts)
+        # The 3 features not drawn add 0.02 - 0.01 + 0.01 = +0.02.
+        assert "the other 3 features add +0.02 together" in footnote
+
+
+def _make_tem_named_anndata(n_subjects: int = 4) -> anndata.AnnData:
+    """Test AnnData whose 8 features carry TEM names from two categories (Size, Shape)."""
+    test_anndata = _make_test_anndata(n_obs=120, n_vars=8, n_subjects=n_subjects)
+    test_anndata.var_names = [
+        "Mito_Area", "Mito_Perimeter", "AreaPerimeter_Ratio", "Mito_Feret_Diameter",
+        "Mito_Circularity", "Mito_Roundness", "Mito_Solidity", "Mito_AR",
+    ]
+    return test_anndata
+
+
+class TestShapGroupSharesInResults:
+    def test_standard_cv_returns_group_shares_with_class_rows(self, figures_kept_open):
+        pytest.importorskip("shap")
+        config = _base_classification_config()
+        config["compute_shap"] = True
+
+        results = run_ml_analysis(_make_tem_named_anndata(), ml_config=config)
+
+        shares = results["shap_group_shares"]
+        assert isinstance(shares, pd.DataFrame)
+        assert {"True class: Old", "True class: Young"} <= set(shares["row"])
+        assert set(shares["group"]) == {"Size", "Shape"}
+
+    def test_logo_returns_group_shares(self, figures_kept_open):
+        pytest.importorskip("shap")
+        config = _base_classification_config()
+        config["compute_shap"] = True
+        config["evaluation_strategy"] = "LOGO"
+        config["model_params"] = {"n_estimators": 5, "max_depth": 2}
+
+        results = run_ml_analysis(_make_tem_named_anndata(), ml_config=config)
+
+        shares = results["shap_group_shares"]
+        assert isinstance(shares, pd.DataFrame)
+        assert {"True class: Old", "True class: Young"} <= set(shares["row"])
+
+    def test_compute_shap_false_has_no_group_shares(self):
+        config = _base_classification_config()
+        config["compute_shap"] = False
+
+        results = run_ml_analysis(_make_test_anndata(), ml_config=config)
+
+        assert results["shap_group_shares"] is None
+
+    def test_shap_max_display_sets_the_number_of_features_drawn(self, figures_kept_open):
+        pytest.importorskip("shap")
+        config = _base_classification_config()
+        config["compute_shap"] = True
+        config["shap_max_display"] = 4
+
+        run_ml_analysis(_make_tem_named_anndata(), ml_config=config)
+
+        titles = [figure.get_suptitle() for figure in figures_kept_open]
+        assert any("Top 4 of 8 features" in title for title in titles)
+        assert not any("Sum of" in title for title in titles)

@@ -43,7 +43,32 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
   and reused in append mode. `annotate_sfc_filename_columns()` works on a
   `.h5ad` already ingested, without reading the `.fcs` files again.
 
+- SHAP summary by group of features (ADR-025): `plot_shap_feature_groups()`,
+  drawn automatically by `run_ml_analysis()` after the SHAP beeswarm
+  (StandardCV and LOGO). Stacked bars show the share of the model's attribution
+  carried by each family of measurement (TEM: Size, Shape, Intensity, Cristae
+  Orientation; SFC: scatter and one family per laser; cluster fractions) and,
+  for bag features, by bag statistic (mean, SD, median, skew); one bar for all
+  the explained samples, one per true class, and a reference bar (share of the
+  features). Explicit title and reading notes for non-specialists. The table is
+  returned as `results["shap_group_shares"]`; `compute_shap_group_shares()` and
+  `assign_feature_groups()` give the table and the groups without a figure;
+  `feature_groups=` imposes custom groups.
+- `ml_config["shap_max_display"]` (default 15): number of top features drawn in
+  the SHAP bar charts, beeswarms and waterfall. Not asked by `configure_ml()`:
+  set it in the config dict (`config["shap_max_display"] = 25`).
+- `SFC_CHANNEL_FAMILY_BY_PREFIX`, `SFC_CHANNEL_FAMILY_ORDER`,
+  `SFC_CHANNEL_FAMILY_COLORS` and `SFC_SCATTER_FAMILY` in
+  `controlled_vocabulary.py`: the family of each SFC channel (scatter, UV,
+  violet, blue, yellow-green, red laser) and its color.
+
 ### Changed
+- SHAP bar charts, beeswarms and waterfall no longer end with a "Sum of N other
+  features" / "N other features" row: they draw the top
+  `ml_config["shap_max_display"]` features (15 real features by default, instead
+  of 14 + the sum row), and their title says how many are drawn ("Top 15 of 268
+  features"). The waterfall is now drawn by the package; the sum of the features
+  not drawn is written under it. The feature-group figure covers every feature.
 - The `UnrecognisedFilenameTokenWarning` of the SFC ingestion now shows two
   ways of declaring an unknown filename word: as a product (`condition_tokens`)
   or as the value of an `.obs` column (`filename_columns`). Words of the
@@ -76,6 +101,12 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
   columns is not a clean out-of-sample estimate. Results are unchanged: this
   only documents a known limitation (docstrings, configuration wizard, README).
   A fix (KMeans fitted on the training subjects of each fold) is planned.
+
+### Fixed
+- SHAP waterfall (StandardCV) was silently skipped for tree-based regression
+  models (their explainer gives one expected value, read as the second one) and
+  is now drawn. Multiclass models still get no waterfall, now with a console
+  message instead of silence.
 
 ## [0.4.0] — 2026-10-28
 

@@ -179,6 +179,11 @@ from mito_marker.analysis.shap_clustering import (
     cluster_shap_values,
     plot_shap_cluster_heatmap,
 )
+from mito_marker.analysis.shap_feature_groups import (
+    assign_feature_groups,
+    compute_shap_group_shares,
+    plot_shap_feature_groups,
+)
 from mito_marker.analysis.stratification import (
     bin_obs_column,
     map_obs_values,
@@ -253,6 +258,10 @@ __all__ = [
     "plot_mil_attention",
     "get_mil_attention_dataframe",
     "run_permutation_test",
+    # Step 10 — SHAP by group of features (shown automatically by run_ml_analysis — ADR-025)
+    "plot_shap_feature_groups",
+    "compute_shap_group_shares",
+    "assign_feature_groups",
     # Step 10 — Clustering analysis (bag sizes + SHAP endotypes)
     "compare_bag_sizes",
     "compute_umap_on_bags",
