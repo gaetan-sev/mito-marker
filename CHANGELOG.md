@@ -6,6 +6,13 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-02
+
+Group colors chosen once in the notebook with `set_group_colors()` stay the
+same in every figure (radar, UMAP, PCA and the other group figures), also in
+Google Colab. No breaking change: without `set_group_colors()`, figures keep
+their colors.
+
 ### Added
 - `set_group_colors()`: fix the color of chosen group values (conditions, age
   groups, ages, subjects, combined groups such as `"Control / Young"`) once in
