@@ -6,6 +6,42 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
 
 ## [Unreleased]
 
+### Added
+- `ml_config["shap_class_order"]` (default `None`): for ordered classes (age
+  groups, stages), the class names from lowest to highest, e.g.
+  `["Young", "Middle", "Old"]`. Adds a SHAP beeswarm of the expected class rank,
+  sum over classes of rank × probability: right of 0 = pushes toward a higher
+  class. Computed from the per-class SHAP values (no extra SHAP run), for models
+  explained on probabilities (RandomForest, ExtraTrees, MLP, SVM, KNeighbors,
+  GaussianNB); skipped with a console note for log-odds models (XGBoost,
+  GradientBoosting, ElasticNet). StandardCV prints a check that baseline + sum of
+  its SHAP values equals the predicted expected rank. A name that is not a class
+  of the target stops `run_ml_analysis()` before training (ADR-026).
+- Multiclass SHAP beeswarms: each feature label ends with its direction, the
+  Spearman correlation between the feature's value and its SHAP value over the
+  dots, e.g. `FSC-A__mean (ρ +0.81)`; `(ρ n/a)` for a constant feature or SHAP
+  value. Binary and regression beeswarms are unchanged.
+
+### Changed
+- LOGO multiclass SHAP bar chart: the single-colour "Global" bar becomes one
+  stacked bar per feature, one segment per class. The bar length and the
+  feature ranking are unchanged (mean of the per-class importances).
+- StandardCV multiclass SHAP bar chart: the classes are stacked in class order
+  (or `shap_class_order`) instead of by importance, so a class keeps the same
+  colour in every chart.
+- `ml_config["shap_per_class_plots"]` now documents what it does: it adds one
+  bar chart and one feature-group figure per class. The per-class beeswarms
+  were and stay always drawn: they are the only signed view of a multiclass
+  model.
+
+### Fixed
+- Multiclass SHAP: the "Global" beeswarm, the mean over classes of the signed
+  SHAP values, is no longer drawn (LOGO and StandardCV). For class
+  probabilities, the exact SHAP values of one feature add up to 0 over the
+  classes, so this beeswarm showed 0 or approximation error; for log-odds, a
+  signed mean over classes has no meaning (ADR-026). The console texts that
+  described it are corrected.
+
 ## [0.6.0] — 2026-12-02
 
 Group colors chosen once in the notebook with `set_group_colors()` stay the

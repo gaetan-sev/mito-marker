@@ -1319,6 +1319,79 @@ how to add them up is a methodological choice.
 
 ---
 
+## ADR-026 — Multiclass SHAP: no signed mean over classes; stacked importance bar; expected class rank for ordered classes
+
+**Date**: 2026-12-02
+**Status**: accepted
+
+**Context**: a multiclass model has one SHAP array per class. The LOGO and
+StandardCV SHAP figures drew a "Global" beeswarm, the mean over classes of the
+signed SHAP values. MLP, SVM, KNeighbors and GaussianNB are explained on
+`predict_proba` (KernelExplainer), RandomForest and ExtraTrees on the class
+probabilities stored in the trees (TreeSHAP). The probabilities add up to 1
+for every sample and SHAP values are linear in the explained output, so the
+exact SHAP values of one feature add up to 0 over the classes: the signed mean
+is 0. KernelExplainer (shap's default `l1_reg="num_features(10)"`) keeps at
+most 10 features per sample and class, chosen class by class, so its sums
+depart from 0, by approximation error only. XGBoost, GradientBoosting and
+ElasticNet are explained on log-odds, which share no common reference across
+classes: a signed mean has no meaning there either. Seen on a 3-class age
+model in mito-marker-lab, EXP-106 (2026-12-02). Gaëtan asked for views that do
+not cancel out, and for a signed view of ordered classes.
+
+**Decision**:
+- No beeswarm averages the signed SHAP values of the classes. Multiclass
+  models get one beeswarm per class, always (`shap_per_class_plots` no longer
+  claims to control them); the console says why there is no global beeswarm.
+- The all-classes importance views combine the classes through absolute
+  values: StandardCV keeps shap's stacked bar; the LOGO bar becomes a stacked
+  bar whose segments are the class importances divided by the number of
+  classes (same length and ranking as before). Classes are stacked in class
+  order, or in `shap_class_order`, so a class keeps its colour.
+  `shap_per_class_plots` adds the per-class bar charts and feature-group
+  figures, as before.
+- `ml_config["shap_class_order"]` (default None) lists the classes from lowest
+  to highest. It must name every class of the target exactly once; this is
+  checked before training. For models explained on probabilities, a beeswarm of
+  the expected class rank E = sum_k rank_k x P_k (ranks 0, 1, 2 …) is drawn
+  before the class beeswarms. Its SHAP values are sum_k rank_k x SHAP_k and its
+  baseline sum_k rank_k x baseline_k: no new SHAP computation. StandardCV
+  prints the check baseline + sum of SHAP = predicted expected rank. In LOGO,
+  the values keep the per-fold scale of the class beeswarms (each fold divides
+  all its classes by one number). Log-odds models get no expected-rank
+  beeswarm, with a console note. Binary and regression ignore the key.
+- Multiclass beeswarm labels end with the Spearman correlation between the
+  feature's value and its SHAP value over the dots, "(ρ +0.81)", or "(ρ n/a)"
+  when either is constant.
+
+**Alternatives considered**:
+- Keep the signed global beeswarm with a warning: it shows 0 or noise; rejected.
+- A beeswarm of |SHAP| averaged over classes: it does not cancel, but loses the
+  direction, which is what a beeswarm adds to the bar chart; rejected.
+- Explain the expected rank with a second KernelExplainer on x -> sum_k rank_k
+  x P_k(x): a second, slow explanation for a value that linearity already gives;
+  rejected.
+- A numeric value per class (e.g. mean age of each class) instead of ranks,
+  giving an expected value in a unit: not needed yet; ranks keep the reading
+  simple. Can be added later as a new option.
+- An ordinal model (e.g. cumulative logit): changes the model, not the figures;
+  out of scope.
+
+**Consequences**:
+- Multiclass runs draw one beeswarm fewer, plus the expected-rank beeswarm
+  when `shap_class_order` is set.
+- The expected rank assumes equal steps between neighbouring classes: Middle
+  sits halfway between Young and Old.
+- For exact SHAP values, shifting every rank by the same number leaves the
+  SHAP values of E unchanged. With KernelExplainer's 10-feature selection the
+  class sums are not exactly 0, so this holds only approximately.
+- ρ gives the direction of a monotonic effect, not its size; with
+  KernelExplainer's 10-feature selection many dots sit at 0, which pulls ρ
+  toward 0.
+- Like every SHAP summary, these views describe the model, not the biology.
+
+---
+
 ## ADR-NNN — Template for future entries
 
 Copy and fill in for each new decision:

@@ -314,7 +314,7 @@ class TestConfigureMl:
             "",              # n_folds: default 5
             "",              # scale_features_in_fold: default no
             "",              # SHAP: default yes
-            "",              # shap_per_class_plots: default (global only)
+            "",              # shap_per_class_plots: default (no per-class charts)
             "",              # random_state: default 42
         ]
         monkeypatch.setattr("builtins.input", _make_input_sequence(responses))
@@ -372,7 +372,7 @@ class TestConfigureMl:
             "",              # scale_features_in_fold: default
             "",              # SHAP: default yes (True)
             "",              # SHAP LOGO threshold: skip
-            "",              # shap_per_class_plots: default (global only)
+            "",              # shap_per_class_plots: default (no per-class charts)
             "",              # random_state: default
         ]
         monkeypatch.setattr("builtins.input", _make_input_sequence(responses))
@@ -401,7 +401,7 @@ class TestConfigureMl:
             "",              # scale_features_in_fold: default
             "",              # SHAP: default yes
             "",              # SHAP LOGO threshold: skip
-            "",              # shap_per_class_plots: default (global only)
+            "",              # shap_per_class_plots: default (no per-class charts)
             "",              # random_state
         ]
         monkeypatch.setattr("builtins.input", _make_input_sequence(responses))
@@ -426,7 +426,7 @@ class TestConfigureMl:
             "",              # n_folds
             "",              # scale_features_in_fold: default
             "",              # SHAP
-            "",              # shap_per_class_plots: default (global only)
+            "",              # shap_per_class_plots: default (no per-class charts)
             "",              # random_state
         ]
         monkeypatch.setattr("builtins.input", _make_input_sequence(responses))
@@ -478,7 +478,7 @@ class TestConfigureMl:
             "",              # n_folds: default
             "",              # scale_features_in_fold: default
             "",              # SHAP: default
-            "",              # shap_per_class_plots: default (global only)
+            "",              # shap_per_class_plots: default (no per-class charts)
             "",              # random_state: default
         ]
         monkeypatch.setattr("builtins.input", _make_input_sequence(responses))
@@ -510,7 +510,7 @@ class TestConfigureMl:
             "",              # n_folds: default
             "",              # scale_features_in_fold: default
             "",              # SHAP: default
-            "",              # shap_per_class_plots: default (global only)
+            "",              # shap_per_class_plots: default (no per-class charts)
             "",              # random_state: default
         ]
         monkeypatch.setattr("builtins.input", _make_input_sequence(responses))
@@ -651,3 +651,48 @@ class TestShapMaxDisplay:
         config["shap_max_display"] = bad_value
         with pytest.raises(TypeError, match="shap_max_display"):
             _validate_ml_config(config)
+
+
+class TestShapClassOrder:
+    """ml_config["shap_class_order"]: type checks (class names are checked by run_ml_analysis)."""
+
+    def test_default_is_none(self):
+        assert get_default_ml_config()["shap_class_order"] is None
+
+    def test_missing_key_passes(self):
+        """Configs written before the key existed must stay valid."""
+        config = get_default_ml_config()
+        del config["shap_class_order"]
+        _validate_ml_config(config)  # must not raise
+
+    @pytest.mark.parametrize("good_value", [["Young", "Middle", "Old"], ("D0", "D6", "D12"), [1, 2, 3]])
+    def test_list_of_names_passes(self, good_value):
+        config = get_default_ml_config()
+        config["shap_class_order"] = good_value
+        _validate_ml_config(config)  # must not raise
+
+    @pytest.mark.parametrize("bad_value", ["Young,Old", [], {"Young": 0}, ["Young", 1.5], ["Young", True]])
+    def test_not_a_list_of_names_raises_type_error(self, bad_value):
+        config = get_default_ml_config()
+        config["shap_class_order"] = bad_value
+        with pytest.raises(TypeError, match="shap_class_order"):
+            _validate_ml_config(config)
+
+    def test_repeated_name_raises_value_error(self):
+        config = get_default_ml_config()
+        config["shap_class_order"] = ["Young", "Old", "Young"]
+        with pytest.raises(ValueError, match="names a class twice"):
+            _validate_ml_config(config)
+
+    def test_configure_ml_returns_the_key_as_none(self, monkeypatch):
+        """The wizard does not ask for it: the key is set by hand after the call."""
+        test_anndata = _make_test_anndata()
+        age_group_index = str(list(test_anndata.obs.columns).index("age_group") + 1)
+        # Same answers as the classification happy path of TestConfigureMl.
+        responses = ["1", age_group_index, "1", "2", "1", "", "", "", "", ""]
+        monkeypatch.setattr("builtins.input", _make_input_sequence(responses))
+
+        config = configure_ml(test_anndata)
+
+        assert config["shap_class_order"] is None
+        _validate_ml_config(config)  # must not raise
