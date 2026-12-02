@@ -6,6 +6,15 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-02
+
+TEM grey levels analysed by default again (ADR-020, **Breaking**); SFC
+filename words declared as `.obs` columns from the notebook (ADR-021); SFC
+preprocessing in Python before ingestion — flowAI, P1, DR+ and FlowJo gates
+replayed (ADR-022 to ADR-024); SHAP figures draw the top features with no
+"Sum of N other features" row, plus a summary by family of measurement and
+by bag statistic (ADR-025).
+
 ### Added
 - SFC preprocessing before ingestion, one function per step, `.fcs` files in
   and `.fcs` files out that FlowJo can reopen (ADR-022, ADR-023, ADR-024;
