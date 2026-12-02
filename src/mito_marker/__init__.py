@@ -48,6 +48,7 @@ from mito_marker.analysis import (
     # Phylogeny vs morphology tanglegram
     assert_ultrametric_divergence_times,
     assign_color_palette,
+    assign_feature_groups,
     bin_obs_column,
     build_species_phylogeny_linkage,
     cluster_shap_values,
@@ -66,6 +67,7 @@ from mito_marker.analysis import (
     compute_mhi_e,
     compute_mhi_s,
     compute_pca,
+    compute_shap_group_shares,
     compute_tanglegram_sensitivity,
     compute_umap,
     compute_umap_on_bags,
@@ -124,6 +126,7 @@ from mito_marker.analysis import (
     plot_phylo_tanglegram,
     plot_radar,
     plot_shap_cluster_heatmap,
+    plot_shap_feature_groups,
     plot_time_curve,
     plot_umap,
     plot_violin,
@@ -241,6 +244,10 @@ __all__ = [
     "run_hdbscan",
     "cluster_shap_values",
     "plot_shap_cluster_heatmap",
+    # SHAP by group of features (ADR-025)
+    "plot_shap_feature_groups",
+    "compute_shap_group_shares",
+    "assign_feature_groups",
     # Feature x group clustermap
     "plot_feature_clustermap",
     # Phylogeny vs morphology tanglegram
