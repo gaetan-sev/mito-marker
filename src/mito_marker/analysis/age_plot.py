@@ -17,9 +17,10 @@ Provides one public function:
   An optional ``color_by`` parameter colours points by a categorical .obs column
   (e.g. ``"condition"``, ``"specie"``), using the same colour-priority order
   as every other plot in this package:
-    1. PREFERRED_CONDITION_COLORS   — researcher-defined overrides.
-    2. .uns['color_palette']        — palette built by assign_color_palette().
-    3. Automatic Set2 fallback.
+    1. .uns['group_colors']         — colors chosen with set_group_colors().
+    2. PREFERRED_CONDITION_COLORS   — researcher-defined overrides.
+    3. .uns['color_palette']        — palette built by assign_color_palette().
+    4. Automatic Set2 fallback.
 
 Three aggregation modes are available via ``subject_id_column``:
 
@@ -57,8 +58,7 @@ from mito_marker.analysis._plot_context import (
     get_run_context_console_text,
     get_run_context_footer_text,
 )
-from mito_marker.analysis.colors import get_subject_colors, sort_values_for_legend
-from mito_marker.controlled_vocabulary import PREFERRED_CONDITION_COLORS
+from mito_marker.analysis.colors import _build_group_color_map, sort_values_for_legend
 
 # ---------------------------------------------------------------------------
 # Private helpers
@@ -71,36 +71,20 @@ def _build_color_map(
 ) -> Dict[str, str]:
     """Map each unique group label to a hex colour string.
 
-    Priority order:
-      1. PREFERRED_CONDITION_COLORS — researcher-defined overrides.
-      2. .uns['color_palette']      — palette built by assign_color_palette().
-      3. Automatic Set2 fallback.
+    Fixed colors come from _build_group_color_map() (colors.py):
+    .uns['group_colors'] (set_group_colors()), then PREFERRED_CONDITION_COLORS,
+    then .uns['color_palette']. Values without a fixed color get automatic
+    Set2 colors.
 
     Args:
-        anndata_object: AnnData that may contain ``.uns['color_palette']``.
+        anndata_object: AnnData that may carry ``.uns['group_colors']`` and
+            ``.uns['color_palette']``.
         unique_labels: Sorted list of unique group label strings.
 
     Returns:
         Dictionary ``{label: hex_color}``.
     """
-    stored_palette: Dict[str, str] = anndata_object.uns.get("color_palette", {})
-    color_map: Dict[str, str] = {}
-    missing_labels: List[str] = []
-
-    for label in unique_labels:
-        key = str(label)
-        if key in PREFERRED_CONDITION_COLORS:
-            color_map[key] = PREFERRED_CONDITION_COLORS[key]
-        elif key in stored_palette:
-            color_map[key] = stored_palette[key]
-        else:
-            missing_labels.append(key)
-
-    if missing_labels:
-        auto_colors = get_subject_colors(missing_labels, palette="Set2")
-        color_map.update(auto_colors)
-
-    return color_map
+    return _build_group_color_map(anndata_object, unique_labels, auto_palette="Set2")
 
 
 def _compute_regression_band(

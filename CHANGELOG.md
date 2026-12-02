@@ -6,6 +6,33 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
 
 ## [Unreleased]
 
+### Added
+- `set_group_colors()`: fix the color of chosen group values (conditions, age
+  groups, ages, subjects, combined groups such as `"Control / Young"`) once in
+  the notebook, for every package figure: radar, UMAP, PCA (2D and 3D),
+  distributions, age curves, channel intensities, time curves, MHI, AMHI and
+  MIL. Colors are stored in `.uns['group_colors']`, win over
+  `PREFERRED_CONDITION_COLORS` and `.uns['color_palette']`, follow subsets and
+  `.h5ad` files, and need no package edit (Google Colab). The console lists the
+  `.obs` column where each value was found and warns about values found
+  nowhere (e.g. `"3"` for an age stored as `3.0`). Before, a value without a
+  fixed color, such as an `age_group` column made by hand in the notebook, got its
+  color from the groups each figure showed, so a figure with one group fewer
+  shifted the colors.
+
+### Changed
+- The group figures look colors up through one shared function in `colors.py`
+  instead of seven copies of the same code. Without `set_group_colors()`,
+  colors are unchanged.
+- `get_color_for_value()` reads `.uns['group_colors']` before
+  `.uns['color_palette']`.
+
+### Fixed
+- `assign_color_palette()` docstring: it suggested editing
+  `.uns['color_palette']` by hand, which has no effect for a value that
+  `PREFERRED_CONDITION_COLORS` declares (`"Young"`, `"Old"`, `"AL"`, `"IF"`,
+  species). It now points to `set_group_colors()`.
+
 ## [0.5.0] — 2026-12-02
 
 TEM grey levels analysed by default again (ADR-020, **Breaking**); SFC

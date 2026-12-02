@@ -19,8 +19,9 @@ family:
       requires an ``x_by`` column that defines the x-axis categories
       (e.g. species on x-axis, condition as left/right half of each violin).
 
-Color assignment follows the existing priority order: PREFERRED_CONDITION_COLORS
-from controlled_vocabulary → .uns['color_palette'] → automatic fallback.
+Color assignment follows the package-wide order: .uns['group_colors']
+(set_group_colors()) → PREFERRED_CONDITION_COLORS → .uns['color_palette']
+→ automatic fallback.
 """
 
 import math
@@ -36,8 +37,7 @@ import scipy.stats
 import seaborn as sns
 
 from mito_marker.analysis._plot_context import get_species_label
-from mito_marker.analysis.colors import get_subject_colors, sort_values_for_legend
-from mito_marker.controlled_vocabulary import PREFERRED_CONDITION_COLORS
+from mito_marker.analysis.colors import _build_group_color_map, sort_values_for_legend
 
 # ---------------------------------------------------------------------------
 # Private helpers
@@ -174,37 +174,21 @@ def _build_color_map(
 ) -> Dict[str, str]:
     """Map each unique group label to a hex color string.
 
-    Priority order (same as radar_plot):
-      1. PREFERRED_CONDITION_COLORS — researcher-defined overrides.
-      2. .uns['color_palette']      — palette built by assign_color_palette().
-      3. Auto-generated Set2 colors — fallback for values absent from both.
+    Fixed colors come from _build_group_color_map() (colors.py):
+    .uns['group_colors'] (set_group_colors()), then PREFERRED_CONDITION_COLORS,
+    then .uns['color_palette']. Values without a fixed color get automatic
+    Set2 colors.
 
     Args:
-        anndata_object: AnnData that may contain ``.uns['color_palette']``.
+        anndata_object: AnnData that may carry ``.uns['group_colors']`` and
+            ``.uns['color_palette']``.
         group_labels: Series of group label strings (one per observation).
 
     Returns:
         Dictionary ``{label: hex_color}``.
     """
     unique_labels = sort_values_for_legend(group_labels.dropna().unique())
-    stored_palette: Dict[str, str] = anndata_object.uns.get("color_palette", {})
-    color_map: Dict[str, str] = {}
-    missing_labels = []
-
-    for label in unique_labels:
-        key = str(label)
-        if key in PREFERRED_CONDITION_COLORS:
-            color_map[key] = PREFERRED_CONDITION_COLORS[key]
-        elif key in stored_palette:
-            color_map[key] = stored_palette[key]
-        else:
-            missing_labels.append(key)
-
-    if missing_labels:
-        auto_colors = get_subject_colors(missing_labels, palette="Set2")
-        color_map.update(auto_colors)
-
-    return color_map
+    return _build_group_color_map(anndata_object, unique_labels, auto_palette="Set2")
 
 
 def _get_data_matrix(anndata_object: anndata.AnnData) -> np.ndarray:

@@ -55,7 +55,7 @@ from sklearn.decomposition import PCA as SklearnPCA
 from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 
-from mito_marker.analysis.colors import sort_values_for_legend
+from mito_marker.analysis.colors import _get_stored_group_colors, sort_values_for_legend
 from mito_marker.analysis.pca_plot import (
     _get_data_and_channels,
     compute_pca,
@@ -1997,7 +1997,13 @@ def analyze_mhi_sensitivity(
     # ── Plot CV vs n_subsample ─────────────────────────────────────────────
     fig, ax = plt.subplots(figsize=(8, 5))
 
-    colors = plt.cm.tab10(np.linspace(0, 1, len(eligible_groups)))
+    # Colors stored in .uns (set_group_colors() first) win over tab10.
+    stored_colors = _get_stored_group_colors(anndata_object)
+    tab10_colors = plt.cm.tab10(np.linspace(0, 1, len(eligible_groups)))
+    colors = [
+        stored_colors.get(str(group_value), tab10_colors[group_index])
+        for group_index, group_value in enumerate(eligible_groups)
+    ]
 
     for color_index, group_value in enumerate(eligible_groups):
         group_df = results_dataframe[results_dataframe["group_value"] == group_value]
@@ -2337,8 +2343,13 @@ def plot_mhi_pca(
     sorted_groups = sort_values_for_legend(set(obs_series))
     n_groups = len(sorted_groups)
 
+    # Colors stored in .uns (set_group_colors() first) win over tab20.
+    stored_colors = _get_stored_group_colors(anndata_object)
     colormap = plt.cm.tab20(np.linspace(0, 1, max(n_groups, 1)))
-    group_to_color = {group: colormap[idx] for idx, group in enumerate(sorted_groups)}
+    group_to_color = {
+        group: stored_colors.get(str(group), colormap[idx])
+        for idx, group in enumerate(sorted_groups)
+    }
 
     fig, ax = plt.subplots(figsize=(8, 6))
 
@@ -3066,10 +3077,11 @@ def plot_mhi_barplot(
     else:
         stds = [np.nan] * len(sorted_groups)
 
-    # Use color palette from .uns if available; fall back to a default palette.
-    color_palette = anndata_object.uns.get("color_palette", {})
+    # Use the colors stored in .uns (set_group_colors() first, then
+    # assign_color_palette()); fall back to a default palette.
+    color_palette = _get_stored_group_colors(anndata_object)
     bar_colors = [
-        color_palette.get(g, f"C{i % 10}") for i, g in enumerate(sorted_groups)
+        color_palette.get(str(g), f"C{i % 10}") for i, g in enumerate(sorted_groups)
     ]
 
     fig, ax = plt.subplots(figsize=(max(5, 1.5 * len(sorted_groups)), 5))
@@ -3188,8 +3200,12 @@ def plot_mhi_scatter_de(
     scatter_df.dropna(subset=["_group"], inplace=True)
 
     sorted_groups = sort_values_for_legend(scatter_df["_group"].unique())
+    # Colors stored in .uns (set_group_colors() first) win over tab10.
+    stored_colors = _get_stored_group_colors(anndata_object)
     colormap = plt.cm.tab10(np.linspace(0, 1, max(len(sorted_groups), 1)))
-    group_to_color = {g: colormap[i] for i, g in enumerate(sorted_groups)}
+    group_to_color = {
+        g: stored_colors.get(str(g), colormap[i]) for i, g in enumerate(sorted_groups)
+    }
 
     print(f"Plotting MHI-D vs MHI-E scatter for '{group_column}'...")
 

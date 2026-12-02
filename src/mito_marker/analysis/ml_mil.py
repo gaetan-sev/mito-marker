@@ -905,8 +905,11 @@ def plot_mil_attention(
 
     conditions = attention_dataframe[target_obs_column].unique()
 
-    # Use the project color palette if available, otherwise fall back to Set2
-    color_palette: Dict[str, object] = anndata_object.uns.get("color_palette", {})
+    # Use the colors stored in .uns (set_group_colors() first, then
+    # assign_color_palette()) if any, otherwise fall back to Set2.
+    from mito_marker.analysis.colors import _get_stored_group_colors
+
+    color_palette: Dict[str, object] = _get_stored_group_colors(anndata_object)
     if not color_palette:
         default_colors = plt.get_cmap("Set2").colors
         color_palette = {

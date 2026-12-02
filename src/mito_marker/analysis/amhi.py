@@ -89,7 +89,7 @@ import umap as UmapLib
 from sklearn.decomposition import PCA as SklearnPCA
 from sklearn.preprocessing import StandardScaler
 
-from mito_marker.analysis.colors import sort_values_for_legend
+from mito_marker.analysis.colors import _get_stored_group_colors, sort_values_for_legend
 from mito_marker.analysis.pca_plot import (
     _LOADING_CONTRIBUTION_FORMULA_TEXT,
     _build_color_map,
@@ -2470,9 +2470,9 @@ def plot_amhi_umap(
     print("[AMHI] UMAP done.")
 
     # ── Step 8: build color map ────────────────────────────────────────────
-    # Prefer colors already stored in .uns['color_palette'] (set by
+    # Prefer colors already stored in .uns (set_group_colors() first, then
     # assign_color_palette()), then fall back to matplotlib tab10.
-    stored_palette = anndata_object.uns.get("color_palette", {})
+    stored_palette = _get_stored_group_colors(anndata_object)
     tab10_colormap = plt.cm.get_cmap("tab10")
     group_color_map: Dict[str, str] = {}
     for tab10_index, group_value in enumerate(unique_groups):

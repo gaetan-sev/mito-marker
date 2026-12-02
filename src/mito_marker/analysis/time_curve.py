@@ -49,8 +49,7 @@ from mito_marker.analysis._plot_context import (
     get_run_context_footer_text,
     get_species_label,
 )
-from mito_marker.analysis.colors import sort_values_for_legend
-from mito_marker.controlled_vocabulary import PREFERRED_CONDITION_COLORS
+from mito_marker.analysis.colors import _lookup_fixed_group_color, sort_values_for_legend
 
 _ANALYSIS_CONFIG_KEY = "analysis_config"
 
@@ -376,24 +375,23 @@ def _build_group_color_map(
     Map group values to hex colours.
 
     Priority:
-    1. PREFERRED_CONDITION_COLORS (AL, IF, and any other declared conditions)
-    2. .uns['color_palette'] (populated by assign_color_palette())
-    3. Auto-generated Set2 colours for any remaining values
+    1. .uns['group_colors'] (colors chosen with set_group_colors())
+    2. PREFERRED_CONDITION_COLORS (AL, IF, and any other declared conditions)
+    3. .uns['color_palette'] (populated by assign_color_palette())
+    4. Auto-generated distinct colours for any remaining values
 
     This ensures distinct colours even when assign_color_palette() has not
     been called — avoiding the #999999 fallback-grey for all groups.
     """
-    stored_palette = anndata_object.uns.get("color_palette", {})
     colors: Dict[str, str] = {}
     unassigned: List[str] = []
 
     for group_value in unique_groups:
-        if group_value in PREFERRED_CONDITION_COLORS:
-            colors[group_value] = PREFERRED_CONDITION_COLORS[group_value]
-        elif group_value in stored_palette:
-            colors[group_value] = stored_palette[group_value]
-        else:
+        fixed_color = _lookup_fixed_group_color(anndata_object, group_value)
+        if fixed_color is None:
             unassigned.append(group_value)
+        else:
+            colors[group_value] = fixed_color
 
     if unassigned:
         auto = _generate_distinct_colors(len(unassigned))
@@ -427,9 +425,9 @@ def _plot_with_groupby(
     """
     Draw one line per (group, channel) combination.
 
-    When only one channel is requested, colour = group (using the stored
-    palette / PREFERRED_CONDITION_COLORS).  When multiple channels are
-    requested, each (group, channel) pair receives its own distinct colour
+    When only one channel is requested, colour = group (set_group_colors(),
+    then PREFERRED_CONDITION_COLORS, then the stored palette).  When multiple
+    channels are requested, each (group, channel) pair receives its own distinct colour
     drawn from tab20 — all lines are solid.
     """
     obs_str = obs_series.astype(str)

@@ -144,6 +144,7 @@ from mito_marker.analysis import (
     save_mhi_to_obs,
     select_channels,
     select_sfc_subset,
+    set_group_colors,
     split_obs_by_threshold,
     subset_by_feature_values,
     subset_by_obs_values,
@@ -183,6 +184,7 @@ __all__ = [
     "assign_color_palette",
     "get_color_for_value",
     "get_subject_colors",
+    "set_group_colors",
     # Step 5 — radar plot
     "plot_radar",
     # Step 5b — per-sample SFC channel intensity profiles (line and bar)
