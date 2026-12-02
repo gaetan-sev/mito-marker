@@ -6,6 +6,15 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-02
+
+Multiclass SHAP figures no longer draw the "Global" beeswarm, the mean over
+classes of the signed SHAP values: for class probabilities it is 0 (ADR-026).
+The all-classes bar chart stacks one segment per class, every class keeps its
+own beeswarm with the direction of each feature (ρ), and ordered classes can
+get a beeswarm of the expected class rank with `ml_config["shap_class_order"]`.
+No breaking change; binary and regression figures are unchanged.
+
 ### Added
 - `ml_config["shap_class_order"]` (default `None`): for ordered classes (age
   groups, stages), the class names from lowest to highest, e.g.
