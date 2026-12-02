@@ -75,6 +75,7 @@ from mito_marker import (
     configure_preprocessing,
     run_preprocessing,
     assign_color_palette,
+    set_group_colors,
     plot_radar,
     compute_umap, plot_umap,
     compute_pca, plot_pca_scatter, plot_pca_biplot,
@@ -108,6 +109,8 @@ sfc_subset = run_preprocessing(spectral_cytometry_anndata, preprocessing_config)
 
 # Assign consistent colors to conditions
 sfc_subset = assign_color_palette(sfc_subset)
+# Optional: fix your own colors, kept identical in every figure
+sfc_subset = set_group_colors(sfc_subset, {"Young": "#2410c0", "Old": "#a90e15"})
 
 # Visualization
 plot_radar(sfc_subset, group_by="subject_ID")
@@ -212,7 +215,7 @@ mito-marker/
 │           ├── normalization.py           # transform_and_normalize()
 │           │
 │           ├── # ── COLORS & VISUALIZATION ───────────────────────
-│           ├── colors.py                  # assign_color_palette(), get_color_for_value(), get_subject_colors()
+│           ├── colors.py                  # assign_color_palette(), set_group_colors(), get_color_for_value(), get_subject_colors()
 │           ├── radar_plot.py              # plot_radar() — polar with jitter scatter
 │           ├── umap_plot.py               # compute_umap(), plot_umap()
 │           ├── pca_plot.py                # compute_pca(), plot_pca_scatter/biplot/trajectory (2D + 3D)
@@ -556,6 +559,7 @@ The analysis pipeline writes results into well-defined AnnData slots:
 | `.obsm['X_umap_n{n}_d{d}']` | `compute_umap` | UMAP coordinates (NaN for unsampled events) |
 | `.uns['analysis_config']` | Multiple steps | Active layer, active selection method |
 | `.uns['color_palette']` | `assign_color_palette` | Condition value → hex color |
+| `.uns['group_colors']` | `set_group_colors` | Group value → hex color chosen in the notebook (wins in every figure) |
 | `.uns['pca_loadings']` | `compute_pca` | Shape `(n_channels, n_components)` |
 | `.uns['mhi_results'][col]['D'/'S'/'E']` | `compute_all_mhi` | MHI results per group |
 | `.uns['amhi_reference']` | `compute_all_mito_mean` | Frozen scaler + PCA bytes for fixed-reference space |
@@ -631,15 +635,28 @@ The fitted parameters (z-score means and SDs, min-max bounds, logicle channel sc
 
 #### Visualization
 
-##### `assign_color_palette` / `get_color_for_value` / `get_subject_colors` — `colors.py`
+##### `assign_color_palette` / `set_group_colors` / `get_color_for_value` / `get_subject_colors` — `colors.py`
 
 ```python
 def assign_color_palette(anndata_object: anndata.AnnData, palette: str = "Set2") -> anndata.AnnData
+def set_group_colors(anndata_object: anndata.AnnData, group_colors: Dict[Any, Any]) -> anndata.AnnData
 def get_color_for_value(anndata_object: anndata.AnnData, condition_value: str, fallback_color: str = "#999999") -> str
 def get_subject_colors(subject_ids: List[str], palette: str = "tab10") -> Dict[str, str]
 ```
 
 Assigns a consistent hex color to every unique value of every filterable `.obs` column, stored in `.uns['color_palette']`. `PREFERRED_CONDITION_COLORS` overrides (declared in `controlled_vocabulary.py`) always win over the automatic palette; already-assigned values are preserved, so calling this twice is idempotent. `get_color_for_value` looks up one value's color from that stored palette. `get_subject_colors` generates a fresh per-subject color mapping at plot time instead — the subject list changes with every `select_sfc_subset()` call, so it is not persisted in `.uns`.
+
+`set_group_colors` fixes the colors you choose, for any group value: a condition, a column made by hand in the notebook (`age_group`), an age, a subject, or a combined group of `group_by=[...]` written `"Control / Young"`. Without it, a value that is neither in `PREFERRED_CONDITION_COLORS` nor stored in `.uns['color_palette']` (`assign_color_palette`, `bin_obs_column`, `split_obs_by_threshold`, `map_obs_values`) gets an automatic color drawn in the order of the groups each figure shows, so a figure with one group fewer shifts every color. Every group figure looks a value up in this order: `.uns['group_colors']` (`set_group_colors`), `PREFERRED_CONDITION_COLORS`, `.uns['color_palette']`, then automatic colors (the MHI figures, the AMHI UMAP and the MIL attention plots skip `PREFERRED_CONDITION_COLORS`). Keys are compared with the text form of the `.obs` value: an age stored as `3.0` is `"3.0"`. The console lists the `.obs` column where each value was found and warns about values found nowhere. A color is any matplotlib color (hex, name, RGB tuple), stored as hex. A second call adds or replaces colors; `del anndata_object.uns['group_colors']` removes them all.
+
+```python
+sfc_subset = set_group_colors(
+    sfc_subset,
+    {"Control": "#377eb8", "KO": "#e41a1c", "Young": "#2410c0", "Old": "#a90e15", "3.0": "#fee391"},
+)
+plot_radar(sfc_subset, group_by="age_group")
+plot_umap(sfc_subset, group_by="age_group")
+plot_pca_scatter(sfc_subset, group_by="age_group")
+```
 
 ##### `plot_radar` — `radar_plot.py`
 

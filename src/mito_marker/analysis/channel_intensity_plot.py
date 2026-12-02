@@ -71,8 +71,7 @@ from mito_marker.analysis._plot_context import (
 # Imported rather than copied: this dict already exists twice (here and in
 # radar_plot.py).  Adding a third copy would make future edits even harder.
 from mito_marker.analysis.channel_aggregation import _LASER_GROUP_ORDER
-from mito_marker.analysis.colors import get_subject_colors, sort_values_for_legend
-from mito_marker.controlled_vocabulary import PREFERRED_CONDITION_COLORS
+from mito_marker.analysis.colors import _build_group_color_map, sort_values_for_legend
 
 _ANALYSIS_CONFIG_KEY = "analysis_config"
 
@@ -572,36 +571,21 @@ def _build_color_map(
     """
     Map sample values to hex colours.
 
-    Priority:
-      1. PREFERRED_CONDITION_COLORS (researcher-declared colours always win)
-      2. .uns['color_palette'] (populated by assign_color_palette())
-      3. Auto-generated Set2 colours for anything left
-
-    Step 3 matters: without it every sample would fall back to the same grey.
+    Fixed colors come from _build_group_color_map() (colors.py):
+    .uns['group_colors'] (set_group_colors()), then PREFERRED_CONDITION_COLORS,
+    then .uns['color_palette']. Values without a fixed color get automatic
+    Set2 colors.
+    Without the automatic step every sample would fall back to the same grey.
 
     Arguments:
-        anndata_object: AnnData possibly carrying .uns['color_palette'].
+        anndata_object: AnnData possibly carrying .uns['group_colors'] and
+                        .uns['color_palette'].
         sample_values: Sample values needing a colour.
 
     Returns:
         A {sample_value: hex_color} dict covering every requested value.
     """
-    stored_palette = anndata_object.uns.get("color_palette", {})
-    colors: Dict[str, str] = {}
-    unassigned: List[str] = []
-
-    for sample_value in sample_values:
-        if sample_value in PREFERRED_CONDITION_COLORS:
-            colors[sample_value] = PREFERRED_CONDITION_COLORS[sample_value]
-        elif sample_value in stored_palette:
-            colors[sample_value] = stored_palette[sample_value]
-        else:
-            unassigned.append(sample_value)
-
-    if unassigned:
-        colors.update(get_subject_colors(unassigned, palette="Set2"))
-
-    return colors
+    return _build_group_color_map(anndata_object, sample_values, auto_palette="Set2")
 
 
 def _shorten_sample_label(sample_value: str, max_length: int = 28) -> str:

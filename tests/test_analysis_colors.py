@@ -15,6 +15,13 @@ Tests verify:
   - get_subject_colors() returns one color per subject ID.
   - Colors are valid hex strings (e.g. "#rrggbb").
   - Empty AnnData (no filterable columns) produces an empty palette.
+  - set_group_colors() stores hex colors in .uns['group_colors'], converts
+    names and RGB tuples, stores numeric keys as text, merges successive calls,
+    rejects invalid colors, reports where each value is found, and survives
+    subsetting and an .h5ad round trip.
+  - Colors set with set_group_colors() win over PREFERRED_CONDITION_COLORS and
+    .uns['color_palette'], also for subject_ID and combined labels.
+  - Every group figure keeps a group's color when it shows fewer groups.
 """
 
 import re
@@ -24,11 +31,22 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from mito_marker.analysis import age_plot as age_plot_module
+from mito_marker.analysis import channel_intensity_plot as channel_intensity_module
+from mito_marker.analysis import distribution_plots as distribution_module
+from mito_marker.analysis import pca_plot as pca_module
+from mito_marker.analysis import radar_plot as radar_module
+from mito_marker.analysis import time_curve as time_curve_module
+from mito_marker.analysis import umap_plot as umap_module
 from mito_marker.analysis.colors import (
     COLOR_PALETTE_KEY,
+    GROUP_COLORS_KEY,
+    _get_stored_group_colors,
+    _lookup_fixed_group_color,
     assign_color_palette,
     get_color_for_value,
     get_subject_colors,
+    set_group_colors,
 )
 from mito_marker.controlled_vocabulary import PREFERRED_CONDITION_COLORS
 
@@ -412,3 +430,223 @@ class TestGetSubjectColors:
         result_set2 = get_subject_colors(subject_ids, palette="Set2")
         # Different palettes should typically yield different colors
         assert result_tab10 != result_set2
+
+
+# ---------------------------------------------------------------------------
+# Tests: set_group_colors — colors chosen in the notebook
+# ---------------------------------------------------------------------------
+
+
+def _make_group_anndata() -> anndata.AnnData:
+    """
+    Build an AnnData with a condition, a notebook-made age_group column, a float
+    age, and subject IDs: the columns a colleague colors figures by.
+    """
+    n_obs = 12
+    obs = pd.DataFrame(
+        {
+            "condition": np.tile(["Control", "KO"], n_obs // 2),
+            "age_group": np.repeat(["Adult", "Middle", "Aged"], n_obs // 3),
+            "age": np.repeat([3.0, 12.0, 24.0], n_obs // 3),
+            "subject_ID": np.repeat(["S1", "S2", "S3", "S4"], n_obs // 4),
+        },
+        index=[f"event_{index}" for index in range(n_obs)],
+    )
+    var = pd.DataFrame(index=[f"CH{index}" for index in range(3)])
+    data_matrix = np.random.default_rng(0).normal(size=(n_obs, 3)).astype(np.float32)
+    return anndata.AnnData(X=data_matrix, obs=obs, var=var)
+
+
+class TestSetGroupColors:
+    """Unit tests for set_group_colors()."""
+
+    def test_stores_hex_colors_in_uns_and_returns_same_object(self):
+        group_anndata = _make_group_anndata()
+        returned = set_group_colors(group_anndata, {"Adult": "#1B9E77", "Aged": "#7570b3"})
+        assert returned is group_anndata
+        assert group_anndata.uns[GROUP_COLORS_KEY] == {"Adult": "#1b9e77", "Aged": "#7570b3"}
+
+    def test_color_names_and_rgb_tuples_become_hex(self):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"Control": "red", "KO": (0.0, 0.0, 1.0)})
+        assert group_anndata.uns[GROUP_COLORS_KEY] == {"Control": "#ff0000", "KO": "#0000ff"}
+
+    def test_numeric_keys_are_stored_as_text(self):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {3.0: "#fee391"})
+        assert group_anndata.uns[GROUP_COLORS_KEY] == {"3.0": "#fee391"}
+
+    def test_second_call_adds_and_replaces(self):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"Adult": "#111111", "Aged": "#222222"})
+        set_group_colors(group_anndata, {"Aged": "#333333", "Middle": "#444444"})
+        assert group_anndata.uns[GROUP_COLORS_KEY] == {
+            "Adult": "#111111",
+            "Aged": "#333333",
+            "Middle": "#444444",
+        }
+
+    def test_invalid_color_raises_and_leaves_uns_untouched(self):
+        group_anndata = _make_group_anndata()
+        with pytest.raises(ValueError, match="Adult"):
+            set_group_colors(group_anndata, {"Adult": "not-a-color", "Aged": "#7570b3"})
+        assert GROUP_COLORS_KEY not in group_anndata.uns
+
+    def test_non_dict_raises_type_error(self):
+        group_anndata = _make_group_anndata()
+        with pytest.raises(TypeError):
+            set_group_colors(group_anndata, [("Adult", "#1b9e77")])
+
+    def test_console_reports_columns_and_warns_for_unknown_values(self, capsys):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"Adult": "#1b9e77", "12.0": "#fe9929", "3": "#000000"})
+        console_output = capsys.readouterr().out
+        adult_line = next(line for line in console_output.splitlines() if "Adult" in line)
+        assert "age_group" in adult_line
+        age_line = next(line for line in console_output.splitlines() if "12.0" in line)
+        assert "age" in age_line
+        assert "WARNING" in console_output
+        assert "['3']" in console_output
+
+    def test_combined_label_is_recognised(self, capsys):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"Control / Adult": "#1b9e77"})
+        console_output = capsys.readouterr().out
+        assert "combined label" in console_output
+        assert "WARNING" not in console_output
+
+    def test_colors_follow_subsetting_and_h5ad_round_trip(self, tmp_path):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"Adult": "#1b9e77", "3.0": "#fee391"})
+        subset_anndata = group_anndata[group_anndata.obs["condition"] == "KO"].copy()
+        assert subset_anndata.uns[GROUP_COLORS_KEY]["Adult"] == "#1b9e77"
+
+        h5ad_path = tmp_path / "group_colors.h5ad"
+        subset_anndata.write_h5ad(h5ad_path)
+        reloaded_anndata = anndata.read_h5ad(h5ad_path)
+        assert dict(reloaded_anndata.uns[GROUP_COLORS_KEY]) == {
+            "Adult": "#1b9e77",
+            "3.0": "#fee391",
+        }
+
+
+class TestGroupColorPriority:
+    """set_group_colors() > PREFERRED_CONDITION_COLORS > .uns['color_palette']."""
+
+    def test_group_colors_win_over_preferred_and_palette(self):
+        group_anndata = _make_group_anndata()
+        preferred_value = "AL"
+        assert preferred_value in PREFERRED_CONDITION_COLORS
+        group_anndata.uns[COLOR_PALETTE_KEY] = {preferred_value: "#000000"}
+        assert _lookup_fixed_group_color(group_anndata, preferred_value) == (
+            PREFERRED_CONDITION_COLORS[preferred_value]
+        )
+        set_group_colors(group_anndata, {preferred_value: "#123456"})
+        assert _lookup_fixed_group_color(group_anndata, preferred_value) == "#123456"
+
+    def test_palette_used_when_no_other_source(self):
+        group_anndata = _make_group_anndata()
+        group_anndata.uns[COLOR_PALETTE_KEY] = {"Adult": "#abcdef"}
+        assert _lookup_fixed_group_color(group_anndata, "Adult") == "#abcdef"
+        assert _lookup_fixed_group_color(group_anndata, "Middle") is None
+
+    def test_numeric_group_value_matches_text_key(self):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"12.0": "#fe9929"})
+        assert _lookup_fixed_group_color(group_anndata, 12.0) == "#fe9929"
+
+    def test_get_color_for_value_reads_group_colors_first(self):
+        group_anndata = _make_group_anndata()
+        group_anndata.uns[COLOR_PALETTE_KEY] = {"Control": "#000000"}
+        set_group_colors(group_anndata, {"Control": "#377eb8"})
+        assert get_color_for_value(group_anndata, "Control") == "#377eb8"
+
+    def test_stored_group_colors_overlay_the_palette(self):
+        group_anndata = _make_group_anndata()
+        group_anndata.uns[COLOR_PALETTE_KEY] = {"Control": "#000000", "KO": "#111111"}
+        set_group_colors(group_anndata, {"Control": "#377eb8"})
+        assert _get_stored_group_colors(group_anndata) == {
+            "Control": "#377eb8",
+            "KO": "#111111",
+        }
+
+
+# Each entry builds the color map one figure module uses for a single
+# condition-like column, given the group values that figure shows.
+_FIGURE_COLOR_BUILDERS = {
+    "radar": lambda anndata_object, column, values: radar_module._build_color_map(
+        anndata_object, column, pd.Series(values)
+    ),
+    "umap": lambda anndata_object, column, values: umap_module._build_color_map_umap(
+        anndata_object, column, values
+    ),
+    "pca": lambda anndata_object, column, values: pca_module._build_color_map(
+        anndata_object, column, values
+    ),
+    "distribution": lambda anndata_object, column, values: (
+        distribution_module._build_color_map(anndata_object, pd.Series(values))
+    ),
+    "age_plot": lambda anndata_object, column, values: age_plot_module._build_color_map(
+        anndata_object, values
+    ),
+    "channel_intensity": lambda anndata_object, column, values: (
+        channel_intensity_module._build_color_map(anndata_object, values)
+    ),
+    "time_curve": lambda anndata_object, column, values: (
+        time_curve_module._build_group_color_map(anndata_object, values)
+    ),
+}
+
+
+class TestGroupColorsAcrossFigures:
+    """A group keeps its color in every figure, whatever groups the figure shows."""
+
+    @pytest.mark.parametrize("figure_name", sorted(_FIGURE_COLOR_BUILDERS))
+    def test_without_fixed_colors_a_missing_group_shifts_colors(self, figure_name):
+        # Documents the problem set_group_colors() solves: "Middle" changes
+        # color when "Aged" is not shown.
+        build_color_map = _FIGURE_COLOR_BUILDERS[figure_name]
+        group_anndata = _make_group_anndata()
+        three_groups = build_color_map(group_anndata, "age_group", ["Adult", "Aged", "Middle"])
+        two_groups = build_color_map(group_anndata, "age_group", ["Adult", "Middle"])
+        assert three_groups["Middle"] != two_groups["Middle"]
+
+    @pytest.mark.parametrize("figure_name", sorted(_FIGURE_COLOR_BUILDERS))
+    def test_fixed_colors_stay_the_same_when_a_group_is_missing(self, figure_name):
+        build_color_map = _FIGURE_COLOR_BUILDERS[figure_name]
+        group_anndata = _make_group_anndata()
+        chosen_colors = {"Adult": "#1b9e77", "Middle": "#d95f02", "Aged": "#7570b3"}
+        set_group_colors(group_anndata, chosen_colors)
+        three_groups = build_color_map(group_anndata, "age_group", ["Adult", "Aged", "Middle"])
+        two_groups = build_color_map(group_anndata, "age_group", ["Adult", "Middle"])
+        assert three_groups == chosen_colors
+        assert two_groups == {"Adult": "#1b9e77", "Middle": "#d95f02"}
+
+    @pytest.mark.parametrize("figure_name", ["radar", "umap", "pca"])
+    def test_subject_colors_can_be_fixed(self, figure_name):
+        build_color_map = _FIGURE_COLOR_BUILDERS[figure_name]
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"S2": "#e41a1c"})
+        subject_colors = build_color_map(group_anndata, "subject_ID", ["S1", "S2", "S3"])
+        assert subject_colors["S2"] == "#e41a1c"
+        assert len(set(subject_colors.values())) == 3
+
+    @pytest.mark.parametrize("figure_name", ["umap", "pca"])
+    def test_combined_labels_can_be_fixed(self, figure_name):
+        build_color_map = _FIGURE_COLOR_BUILDERS[figure_name]
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"KO / Aged": "#e41a1c"})
+        combined_colors = build_color_map(
+            group_anndata, ["condition", "age_group"], ["Control / Aged", "KO / Aged"]
+        )
+        assert combined_colors["KO / Aged"] == "#e41a1c"
+        assert combined_colors["Control / Aged"] != "#e41a1c"
+
+    def test_radar_combined_labels_can_be_fixed(self):
+        group_anndata = _make_group_anndata()
+        set_group_colors(group_anndata, {"KO / Aged": "#e41a1c"})
+        group_labels = radar_module._get_group_labels(group_anndata, ["condition", "age_group"])
+        combined_colors = radar_module._build_color_map(
+            group_anndata, ["condition", "age_group"], group_labels
+        )
+        assert combined_colors["KO / Aged"] == "#e41a1c"

@@ -93,7 +93,7 @@ mito-marker/
 │           ├── selection.py              # select_sfc_subset()
 │           ├── feature_selection.py      # select_channels(), get_selected_data_matrix()
 │           ├── normalization.py          # transform_and_normalize()
-│           ├── colors.py                 # assign_color_palette(), get_color_for_value()
+│           ├── colors.py                 # assign_color_palette(), set_group_colors(), get_color_for_value()
 │           ├── radar_plot.py             # plot_radar()
 │           ├── umap_plot.py              # compute_umap(), plot_umap()
 │           ├── pca_plot.py               # compute_pca(), plot_pca_scatter/biplot/trajectory (2D + 3D)

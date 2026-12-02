@@ -24,7 +24,7 @@ Typical usage:
 """
 
 from math import ceil
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 import anndata
 import matplotlib.pyplot as plt
@@ -39,9 +39,8 @@ from mito_marker.analysis._plot_context import (
     get_species_label,
 )
 from mito_marker.analysis.colors import (
-    COLOR_PALETTE_KEY,
-    _generate_auto_colors,
-    get_subject_colors,
+    _build_group_color_map,
+    _lookup_fixed_group_color,
     sort_values_for_legend,
 )
 
@@ -796,62 +795,41 @@ def _build_color_map_umap(
     anndata_object: anndata.AnnData,
     group_by: Union[str, List[str]],
     unique_groups: List,
-) -> dict:
+) -> Dict[str, str]:
     """
-    Build a {group_value_string: hex_color} mapping for UMAP scatter.
+    Build a {group_value_string: hex_color} mapping for the UMAP scatter.
 
-    Color priority:
-      1. PREFERRED_CONDITION_COLORS from controlled_vocabulary.py.
-      2. Palette stored in .uns['color_palette'] by assign_color_palette().
-      3. Auto-generated Set2 colors for any values not covered by 1 or 2.
-
-    For combined group_by lists, combined labels are not in any stored palette
-    so tab20 colors are generated automatically.
+    Fixed colors come from _build_group_color_map() (colors.py):
+    .uns['group_colors'] (set_group_colors()), then PREFERRED_CONDITION_COLORS,
+    then .uns['color_palette']. Values without a fixed color get automatic
+    colors: tab20 for combined groups (list of columns), tab10 for subject_ID,
+    Set2 for condition columns (with a console warning, since those colors
+    depend on which groups the figure shows).
 
     Arguments:
-        anndata_object: AnnData with optional .uns['color_palette'].
+        anndata_object: AnnData that may carry .uns['group_colors'] and
+                        .uns['color_palette'].
         group_by: Name of the grouping .obs column, or a list of column names.
         unique_groups: Ordered list of unique group values to map.
 
     Returns:
         Dict mapping each group value (as string) to a hex color.
     """
-    from mito_marker.controlled_vocabulary import PREFERRED_CONDITION_COLORS
-
-    # Multi-column combination: combined labels are not in any stored palette.
     if isinstance(group_by, list):
-        return get_subject_colors([str(g) for g in unique_groups], palette="tab20")
-
-    if group_by == _SUBJECT_ID_COLUMN:
-        return get_subject_colors([str(g) for g in unique_groups], palette="tab10")
-
-    stored_palette = anndata_object.uns.get(COLOR_PALETTE_KEY, {})
-
-    # Identify values that have no color in either source.
-    uncolored = [
-        str(g) for g in unique_groups
-        if str(g) not in stored_palette and str(g) not in PREFERRED_CONDITION_COLORS
-    ]
-
-    if uncolored:
-        print(
-            f"WARNING: {len(uncolored)} group value(s) have no color in the palette "
-            f"({uncolored}). Auto-assigning Set2 colors. "
-            "Call assign_color_palette() before plotting for consistent colors."
-        )
-        auto_colors = _generate_auto_colors(len(uncolored), "Set2")
-        auto_map = dict(zip(uncolored, auto_colors))
+        auto_palette = "tab20"
+    elif group_by == _SUBJECT_ID_COLUMN:
+        auto_palette = "tab10"
     else:
-        auto_map = {}
+        auto_palette = "Set2"
+        uncolored = [
+            str(group_value) for group_value in unique_groups
+            if _lookup_fixed_group_color(anndata_object, group_value) is None
+        ]
+        if uncolored:
+            print(
+                f"WARNING: {len(uncolored)} group value(s) have no fixed color "
+                f"({uncolored}). Auto-assigning Set2 colors, which can differ "
+                "between figures. Call set_group_colors() before plotting to fix them."
+            )
 
-    color_map: dict = {}
-    for g in unique_groups:
-        g_str = str(g)
-        if g_str in PREFERRED_CONDITION_COLORS:
-            color_map[g_str] = PREFERRED_CONDITION_COLORS[g_str]
-        elif g_str in stored_palette:
-            color_map[g_str] = stored_palette[g_str]
-        else:
-            color_map[g_str] = auto_map.get(g_str, "#999999")
-
-    return color_map
+    return _build_group_color_map(anndata_object, unique_groups, auto_palette=auto_palette)

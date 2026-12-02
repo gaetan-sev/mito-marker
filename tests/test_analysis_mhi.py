@@ -104,6 +104,7 @@ from mito_marker.analysis.mhi import (
     validate_mhi_with_chimeras,
 )
 import mito_marker.analysis.mhi as mhi_module
+from mito_marker.analysis.colors import set_group_colors
 from mito_marker.analysis.selection import _ANALYSIS_CONFIG_KEY
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1628,6 +1629,43 @@ class TestPlotMhiScatterDE:
         plot_mhi_scatter_de(
             adata, group_by="condition", nest_aggregate_by="subject_ID"
         )
+
+
+class TestMhiFiguresUseGroupColors:
+    """Colors chosen with set_group_colors() reach the MHI figures."""
+
+    @staticmethod
+    def _figure_colors() -> set:
+        import matplotlib.colors as mcolors
+        import matplotlib.pyplot as plt
+
+        figure_colors = set()
+        for axis in plt.gcf().axes:
+            for patch in axis.patches:
+                figure_colors.add(mcolors.to_hex(patch.get_facecolor()))
+            for collection in axis.collections:
+                for face_color in collection.get_facecolors():
+                    figure_colors.add(mcolors.to_hex(face_color))
+        plt.close("all")
+        return figure_colors
+
+    def test_barplot_uses_chosen_color(self) -> None:
+        import matplotlib.pyplot as plt
+
+        plt.close("all")
+        mhi_anndata = _make_mhi_anndata()
+        set_group_colors(mhi_anndata, {"sub_1": "#e41a1c"})
+        plot_mhi_barplot(mhi_anndata, group_by="subject_ID")
+        assert "#e41a1c" in self._figure_colors()
+
+    def test_scatter_de_uses_chosen_color(self) -> None:
+        import matplotlib.pyplot as plt
+
+        plt.close("all")
+        mhi_anndata = _make_mhi_anndata()
+        set_group_colors(mhi_anndata, {"sub_1": "#e41a1c"})
+        plot_mhi_scatter_de(mhi_anndata, group_by="subject_ID")
+        assert "#e41a1c" in self._figure_colors()
 
 
 class TestPlotMhiStripplot:

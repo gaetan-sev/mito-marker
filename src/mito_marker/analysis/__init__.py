@@ -11,6 +11,7 @@ Pipeline order:
     2. select_channels()         — feature selection (MIM, CMI, HighVariance, PCALoadings)
     3. transform_and_normalize() — transformation (Arcsinh/Logicle) + normalization
     4. assign_color_palette()    — assign consistent hex colors to conditions
+       set_group_colors()        — fix chosen colors for groups in every figure
     4b. bin_obs_column()         — stratify population by quantile bins (tertiles, quartiles…)
     4b. split_obs_by_threshold() — split population into 2 groups by a fixed cut-off value
     4b. map_obs_values()         — merge categorical values into custom group labels
@@ -103,6 +104,7 @@ from mito_marker.analysis.colors import (
     assign_color_palette,
     get_color_for_value,
     get_subject_colors,
+    set_group_colors,
     sort_values_for_legend,
 )
 from mito_marker.analysis.distribution_plots import plot_density, plot_histogram, plot_violin
@@ -204,6 +206,7 @@ __all__ = [
     "assign_color_palette",
     "get_color_for_value",
     "get_subject_colors",
+    "set_group_colors",
     "sort_values_for_legend",
     # Step 4b — population stratification
     "bin_obs_column",

@@ -61,10 +61,9 @@ from mito_marker.analysis._plot_context import (
     get_run_context_footer_text,
     get_species_label,
 )
-from mito_marker.analysis.colors import get_subject_colors, sort_values_for_legend
+from mito_marker.analysis.colors import _build_group_color_map, sort_values_for_legend
 from mito_marker.analysis.feature_selection import _get_analytical_mask
 from mito_marker.controlled_vocabulary import (
-    PREFERRED_CONDITION_COLORS,
     TEM_FEATURE_CATEGORIES,
     TEM_FEATURE_CATEGORY_COLORS,
     TEM_FEATURE_CATEGORY_ORDER,
@@ -1462,15 +1461,15 @@ def _build_color_map(
     """
     Build a {group_value: hex_color} mapping for the given grouping column(s).
 
-    For subject_ID (single column): generates colors from tab10 at plot time.
-    For combined groups (list of columns): auto-generates distinct colors from
-    tab20 — combined labels have no entry in PREFERRED_CONDITION_COLORS or the
-    stored color palette.
-    For single condition columns: reads from .uns['color_palette'] with
-    PREFERRED_CONDITION_COLORS override, auto-generates for unknown values.
+    Fixed colors come from _build_group_color_map() (colors.py):
+    .uns['group_colors'] (set_group_colors()), then PREFERRED_CONDITION_COLORS,
+    then .uns['color_palette']. Values without a fixed color get automatic
+    colors: tab20 for combined groups (list of columns), tab10 for subject_ID,
+    Set2 for condition columns.
 
     Arguments:
-        anndata_object: AnnData with .uns['color_palette'] optionally populated.
+        anndata_object: AnnData that may carry .uns['group_colors'] and
+                        .uns['color_palette'].
         group_by: Name of the .obs grouping column, or a list of column names.
         group_labels: Series of group values for the plotted observations.
 
@@ -1478,40 +1477,15 @@ def _build_color_map(
         Dict mapping each unique group value (as string) to a hex color.
     """
     unique_groups = sort_values_for_legend(group_labels.dropna().unique())
-    unique_group_strings = [str(g) for g in unique_groups]
 
-    # Multi-column combination: combined labels are not in any stored palette.
     if isinstance(group_by, list):
-        return get_subject_colors(unique_group_strings, palette="tab20")
+        auto_palette = "tab20"
+    elif group_by == _SUBJECT_ID_COLUMN:
+        auto_palette = "tab10"
+    else:
+        auto_palette = "Set2"
 
-    if group_by == _SUBJECT_ID_COLUMN:
-        # Subject colors are generated fresh from tab10 — not stored in .uns.
-        return get_subject_colors(unique_group_strings, palette="tab10")
-
-    # Condition colors — priority order:
-    #   1. PREFERRED_CONDITION_COLORS — researcher-defined overrides that always win.
-    #   2. .uns['color_palette']      — stored palette built by assign_color_palette().
-    #   3. Auto-generated Set2 colors — fallback for values absent from both sources.
-    # Checking PREFERRED_CONDITION_COLORS directly ensures that custom colors are
-    # applied even when assign_color_palette() has not been called beforehand.
-    stored_palette: Dict[str, str] = anndata_object.uns.get("color_palette", {})
-    color_map = {}
-    missing_values = []
-    for group_value in unique_groups:
-        key = str(group_value)
-        if key in PREFERRED_CONDITION_COLORS:
-            color_map[key] = PREFERRED_CONDITION_COLORS[key]
-        elif key in stored_palette:
-            color_map[key] = stored_palette[key]
-        else:
-            missing_values.append(key)
-
-    if missing_values:
-        # Auto-generate distinct colors for values absent from the palette.
-        auto_colors = get_subject_colors(missing_values, palette="Set2")
-        color_map.update(auto_colors)
-
-    return color_map
+    return _build_group_color_map(anndata_object, unique_groups, auto_palette=auto_palette)
 
 
 def _draw_all_scatter_clouds(
