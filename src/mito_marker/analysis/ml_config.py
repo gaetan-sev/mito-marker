@@ -213,6 +213,7 @@ def get_default_ml_config() -> dict:
           model_name, model_params,
           evaluation_strategy, test_size, n_folds,
           compute_shap, shap_waterfall_sample_index, shap_max_display,
+          shap_logo_min_fold_score, shap_per_class_plots, shap_class_order,
           random_state
     """
     return {
@@ -269,11 +270,17 @@ def get_default_ml_config() -> dict:
         # feature-group figure shown after the beeswarm covers all of them.
         "shap_max_display":           DEFAULT_SHAP_MAX_DISPLAY,
         "shap_logo_min_fold_score":   None,
-        # When True, plot one SHAP chart per class in addition to the global chart.
-        # For multiclass models the global chart (mean |SHAP| across classes) is always
-        # shown first.  Per-class charts add detail but multiply the number of figures
-        # by the number of classes — set to False (default) to suppress them.
+        # Multiclass only. When True, also draw one importance bar chart and one
+        # feature-group figure per class, after the all-classes ones. The per-class
+        # beeswarms are always drawn: they are the only signed view of a multiclass
+        # model (ADR-026). Set to False (default) to keep the number of figures low.
         "shap_per_class_plots":       False,
+        # Multiclass only. None (default) = classes have no order. A list of the
+        # class names from lowest to highest (e.g. ["Young", "Middle", "Old"]) adds
+        # a beeswarm of the expected class rank, sum over classes of
+        # rank x probability (ranks 0, 1, 2 ...), for models explained on
+        # probabilities (ADR-026). Must name every class of the target exactly once.
+        "shap_class_order":           None,
         # Reproducibility
         "random_state":               42,
         # MIL strategy parameters (only used when strategy == "MIL")
@@ -566,17 +573,17 @@ def configure_ml(anndata_object: anndata.AnnData) -> dict:
     shap_per_class_plots: bool = False
     if compute_shap and task_type == "classification":
         print(
-            "  Show separate SHAP plots per target class?\n"
-            "  (Global chart always shown first; per-class charts add one figure per class.)\n"
-            "  (1) No  — global chart only [default]\n"
-            "  (2) Yes — global chart + one chart per class"
+            "  Multiclass models: also draw the SHAP importance charts per target class?\n"
+            "  (The all-classes bar chart and one beeswarm per class are always drawn.)\n"
+            "  (1) No  — all-classes bar chart and feature-group figure only [default]\n"
+            "  (2) Yes — plus one bar chart and one feature-group figure per class"
         )
         per_class_answer = input("  Choice [1]: ").strip() or "1"
         shap_per_class_plots = per_class_answer == "2"
         if shap_per_class_plots:
-            print("  => Per-class SHAP charts enabled.")
+            print("  => Per-class SHAP bar charts and feature-group figures enabled.")
         else:
-            print("  => Global chart only.")
+            print("  => All-classes bar chart and feature-group figure only.")
     print()
 
     # ------------------------------------------------------------------
@@ -620,6 +627,11 @@ def configure_ml(anndata_object: anndata.AnnData) -> dict:
             f"   shap_max_display     : {DEFAULT_SHAP_MAX_DISPLAY} top features drawn "
             "(change with config['shap_max_display'] = 25)"
         )
+        if task_type == "classification":
+            print(
+                "   shap_class_order     : None (ordered classes, 3 or more: set "
+                "config['shap_class_order'] = ['Young', 'Middle', 'Old'], lowest first)"
+            )
     if strategy == "MIL":
         print("   Tip: use plot_mil_attention() and get_mil_attention_dataframe() for results.")
     else:
@@ -658,6 +670,7 @@ def configure_ml(anndata_object: anndata.AnnData) -> dict:
         "shap_max_display":           DEFAULT_SHAP_MAX_DISPLAY,   # not prompted — set manually after call
         "shap_logo_min_fold_score":   shap_logo_min_fold_score,
         "shap_per_class_plots":       shap_per_class_plots,
+        "shap_class_order":           None,   # not prompted — set manually after call
         "random_state":               random_state,
         # MIL parameters (passthrough into ml_mil.train_mil_model via ml_config)
         "mil_encoder_dim":    32,
@@ -773,6 +786,29 @@ def _validate_ml_config(ml_config: dict) -> None:
             raise ValueError(
                 f"ml_config['shap_logo_min_fold_score'] must be > 0, "
                 f"got {threshold_value!r}"
+            )
+
+    # shap_class_order is optional — None or a list of distinct class names
+    # (str or int). Whether they match the classes of the target is checked by
+    # run_ml_analysis(), once the target column has been read.
+    class_order_value = ml_config.get("shap_class_order", None)
+    if class_order_value is not None:
+        if not isinstance(class_order_value, (list, tuple)) or len(class_order_value) == 0:
+            raise TypeError(
+                "ml_config['shap_class_order'] must be None or a non-empty list of class "
+                f"names, from lowest to highest; got {class_order_value!r}"
+            )
+        for class_value in class_order_value:
+            if isinstance(class_value, bool) or not isinstance(class_value, (str, int)):
+                raise TypeError(
+                    "ml_config['shap_class_order'] must contain class names (str or int), "
+                    f"got {class_value!r} ({type(class_value).__name__})"
+                )
+        class_order_as_text = [str(class_value) for class_value in class_order_value]
+        if len(set(class_order_as_text)) != len(class_order_as_text):
+            raise ValueError(
+                "ml_config['shap_class_order'] names a class twice: "
+                f"{class_order_value!r}"
             )
 
     # logo_group_by_column is optional — None or a non-empty string.

@@ -199,6 +199,17 @@ feature a contribution score. Used in `ml_pipeline.py` and `shap_clustering.py`
 to identify which mitochondrial morphology features drive predictions. TreeSHAP
 for tree models (XGBoost); KernelSHAP or LinearSHAP for ElasticNet.
 
+### Expected class rank (SHAP)
+
+For a model predicting ordered classes (e.g. Young < Middle < Old), the expected
+class rank is the sum over classes of rank × predicted probability, with ranks
+0, 1, 2 … from the lowest class: 1.1 = "a little above Middle". SHAP values are
+additive, so the SHAP value of the expected rank is the same weighted sum of the
+per-class SHAP values: positive = the feature pushes the prediction toward a
+higher class. It assumes equal steps between neighbouring classes and is only
+defined on probabilities, not on log-odds. Set with
+`ml_config["shap_class_order"]` (ADR-026).
+
 ### HDBSCAN
 
 Hierarchical Density-Based Spatial Clustering of Applications with Noise.

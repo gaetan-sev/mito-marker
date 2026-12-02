@@ -311,6 +311,26 @@ def run_ml_analysis(
         filtered_obs = anndata_object.obs
 
     # ------------------------------------------------------------------
+    # Step 2c: Check ml_config["shap_class_order"] against the target classes
+    # ------------------------------------------------------------------
+    # Checked before training: a typo would otherwise stop the run only at the
+    # SHAP figures, after the whole evaluation.
+    shap_class_order = ml_config.get("shap_class_order")
+    if (
+        shap_class_order is not None
+        and task_type == "classification"
+        and ml_config["compute_shap"]
+        and strategy != "MIL"
+    ):
+        _validate_shap_class_order(
+            shap_class_order, [str(class_value) for class_value in np.unique(target_labels)]
+        )
+        print(
+            "  SHAP class order   : "
+            + " < ".join(str(class_value) for class_value in shap_class_order)
+        )
+
+    # ------------------------------------------------------------------
     # Step 3: Apply Bags strategy if requested
     # ------------------------------------------------------------------
     if strategy == "Bags":
@@ -531,6 +551,7 @@ def run_ml_analysis(
                         n_folds_used=n_folds_used,
                         n_samples_explained=0 if logo_oof_X is None else logo_oof_X.shape[0],
                     ),
+                    class_order=shap_class_order,
                 )
                 _plot_logo_shap_bar(
                     averaged_importance=logo_importance,
@@ -542,8 +563,11 @@ def run_ml_analysis(
                     max_display=shap_max_display,
                     show_per_class=shap_per_class,
                     species_label=species_label,
+                    class_order=shap_class_order,
                 )
             # Beeswarm from OOF per-sample SHAP values (one dot per left-out sample).
+            # Multiclass: one beeswarm per class (always), preceded by the expected
+            # class rank when the classes are ordered (ADR-026).
             if logo_oof_shap is not None and logo_oof_X is not None:
                 _draw_logo_shap_beeswarm(
                     oof_shap=logo_oof_shap,
@@ -554,9 +578,9 @@ def run_ml_analysis(
                     model_name=model_name,
                     target_obs_column=target_obs_column,
                     max_display=shap_max_display,
-                    show_per_class=shap_per_class,
                     species_label=species_label,
                     task_type=task_type,
+                    class_order=shap_class_order,
                 )
             # Feature-group figure from the same OOF SHAP values: every feature,
             # summed by family of measurement and by bag statistic (ADR-025).
@@ -1373,6 +1397,229 @@ def _get_shap_explainer_type(model_name: str) -> str:
     return "KernelExplainer"
 
 
+def _shap_output_is_probability(model_name: str, task_type: str) -> bool:
+    """
+    Tell whether the SHAP values of a model explain class probabilities.
+
+    KernelExplainer explains predict_proba (MLP, SVM, KNeighbors, GaussianNB),
+    and TreeSHAP explains the class probabilities stored in the leaves of
+    RandomForest and ExtraTrees. XGBoost, GradientBoosting and ElasticNet
+    (logistic regression) are explained on the log-odds scale, before the
+    conversion to probabilities.
+
+    Arguments:
+        model_name: One of ALLOWED_MODEL_NAMES.
+        task_type:  "classification" or "regression".
+
+    Returns:
+        True for a classifier explained on probabilities; False for a
+        classifier explained on log-odds and for every regression model.
+    """
+    if task_type != "classification":
+        return False
+    return (
+        _get_shap_explainer_type(model_name) == "KernelExplainer"
+        or model_name in ("RandomForest", "ExtraTrees")
+    )
+
+
+def _validate_shap_class_order(class_order: list, class_names: List[str]) -> None:
+    """
+    Check that ml_config["shap_class_order"] names every class exactly once.
+
+    run_ml_analysis() calls it before training, so that a typo stops the run
+    at once instead of after the whole evaluation (hours for a LOGO model
+    explained by KernelExplainer). Names are compared as text: an integer
+    class 2 matches "2".
+
+    Arguments:
+        class_order: Class names from lowest to highest (ml_config["shap_class_order"]).
+        class_names: Classes of the target, as text.
+
+    Raises:
+        ValueError: A class of the target is missing from class_order, a name
+                    is not a class of the target, or a class is named twice.
+    """
+    order_as_text = [str(class_value) for class_value in class_order]
+    missing_classes = [name for name in class_names if name not in order_as_text]
+    unknown_names = [name for name in order_as_text if name not in class_names]
+    repeated_names = sorted({name for name in order_as_text if order_as_text.count(name) > 1})
+    if missing_classes or unknown_names or repeated_names:
+        problem_lines = []
+        if missing_classes:
+            problem_lines.append(f"  Missing          : {missing_classes}")
+        if unknown_names:
+            problem_lines.append(f"  Not a class      : {unknown_names}")
+        if repeated_names:
+            problem_lines.append(f"  Named twice      : {repeated_names}")
+        raise ValueError(
+            "ml_config['shap_class_order'] must name every class of the target exactly "
+            "once, from lowest to highest.\n"
+            f"  Target classes   : {list(class_names)}\n"
+            f"  shap_class_order : {list(class_order)}\n" + "\n".join(problem_lines)
+        )
+
+
+def _class_display_order(class_order: Optional[list], class_names: List[str]) -> List[int]:
+    """
+    Return the positions of the classes in the order the SHAP figures show them.
+
+    Arguments:
+        class_order: ml_config["shap_class_order"] (lowest class first), or None.
+        class_names: Class names in model order (the order of the SHAP arrays).
+
+    Returns:
+        Model positions sorted from the lowest to the highest class when
+        class_order is given for 3 classes or more; model order otherwise.
+    """
+    if class_order is None or len(class_names) < 3:
+        return list(range(len(class_names)))
+    _validate_shap_class_order(class_order, class_names)
+    order_as_text = [str(class_value) for class_value in class_order]
+    return sorted(range(len(class_names)), key=lambda position: order_as_text.index(class_names[position]))
+
+
+def _expected_rank_class_ranks(
+    class_order: Optional[list],
+    class_names: List[str],
+    output_is_probability: bool,
+) -> Optional[np.ndarray]:
+    """
+    Return the rank of each class for the expected-rank beeswarm, or None.
+
+    The expected class rank is E = sum over classes of rank x P(class), with
+    rank 0 for the lowest class of class_order, 1 for the next one, and so on.
+    It is only defined on probabilities: a weighted sum of log-odds is not an
+    expected rank, so None is returned for models explained on log-odds.
+
+    Arguments:
+        class_order:           ml_config["shap_class_order"], or None.
+        class_names:           Class names in model order.
+        output_is_probability: Value of _shap_output_is_probability().
+
+    Returns:
+        Float array of ranks, one per class in model order; None when class_order
+        is None, when there are fewer than 3 classes, or when the SHAP values
+        explain log-odds.
+    """
+    if class_order is None or len(class_names) < 3 or not output_is_probability:
+        return None
+    _validate_shap_class_order(class_order, class_names)
+    order_as_text = [str(class_value) for class_value in class_order]
+    return np.array([order_as_text.index(name) for name in class_names], dtype=float)
+
+
+def _weight_by_class_rank(per_class_values, class_ranks: np.ndarray) -> np.ndarray:
+    """
+    Combine per-class values into the value for the expected class rank.
+
+    SHAP values are linear in the explained output. The expected rank is
+    E = sum_k rank_k x P_k, so the SHAP value of E for one feature and one
+    sample is sum_k rank_k x SHAP_k, and its baseline is sum_k rank_k x
+    baseline_k: no new SHAP computation is needed. The same weighting turns
+    the class probabilities into the predicted expected rank.
+
+    For exact SHAP values of probabilities, the SHAP values of the classes add
+    up to 0 for every sample and feature, so adding the same number to every
+    rank leaves the SHAP values of E unchanged (only the baseline moves).
+
+    Arguments:
+        per_class_values: One entry per class in model order: 2D SHAP arrays
+                          (n_samples, n_features), or one baseline per class.
+        class_ranks:      Rank of each class (_expected_rank_class_ranks).
+
+    Returns:
+        Array shaped like one entry of per_class_values (a 0-d array for baselines).
+    """
+    stacked_values = np.stack([np.asarray(class_values, dtype=float) for class_values in per_class_values])
+    return np.tensordot(np.asarray(class_ranks, dtype=float), stacked_values, axes=1)
+
+
+def _spearman_by_feature(shap_matrix: np.ndarray, feature_matrix: np.ndarray) -> np.ndarray:
+    """
+    Spearman correlation, over the samples, between each feature's value and its SHAP value.
+
+    Gives the direction of a feature in a beeswarm in one number: +1 = the
+    higher the value, the more the feature pushes the output up; -1 = the
+    higher the value, the more it pushes the output down. Computed as the
+    Pearson correlation of the ranks (ties get their average rank).
+
+    Arguments:
+        shap_matrix:    2D SHAP array (n_samples, n_features).
+        feature_matrix: Feature values of the same samples (n_samples, n_features).
+
+    Returns:
+        1D array (n_features,). NaN where the feature or its SHAP value is
+        constant over the samples (no ranking possible) or contains NaN.
+    """
+    from scipy.stats import rankdata
+
+    value_ranks = rankdata(np.asarray(feature_matrix, dtype=float), axis=0)
+    shap_ranks = rankdata(np.asarray(shap_matrix, dtype=float), axis=0)
+    centred_value_ranks = value_ranks - value_ranks.mean(axis=0)
+    centred_shap_ranks = shap_ranks - shap_ranks.mean(axis=0)
+    rank_covariance = np.sum(centred_value_ranks * centred_shap_ranks, axis=0)
+    rank_scale = np.sqrt(
+        np.sum(centred_value_ranks ** 2, axis=0) * np.sum(centred_shap_ranks ** 2, axis=0)
+    )
+    correlations = np.full(rank_scale.shape, np.nan)
+    # A constant column has a scale of 0; a column with NaN has a NaN scale.
+    # Both comparisons are False, so these columns stay NaN.
+    has_spread = rank_scale > 1e-12
+    correlations[has_spread] = rank_covariance[has_spread] / rank_scale[has_spread]
+    return correlations
+
+
+def _label_with_direction(feature_name: str, correlation: float) -> str:
+    """
+    Feature label with its Spearman direction, e.g. "FSC-A__mean (ρ +0.81)".
+
+    Arguments:
+        feature_name: Feature name.
+        correlation:  Value from _spearman_by_feature (may be NaN).
+
+    Returns:
+        The label; "(ρ n/a)" when the correlation is NaN.
+    """
+    if np.isnan(correlation):
+        return f"{feature_name} (ρ n/a)"
+    # round(...) + 0.0 turns -0.0 into 0.0, so a tiny negative value prints "+0.00".
+    return f"{feature_name} (ρ {round(float(correlation), 2) + 0.0:+.2f})"
+
+
+def _print_direction_paragraph() -> None:
+    """Print how to read the "(ρ +0.81)" after the feature names of a multiclass beeswarm."""
+    _print_labelled_paragraph(
+        "Direction (ρ)",
+        "after each feature name, the Spearman correlation over the dots between the "
+        "feature's value and its SHAP value. + = the higher the value, the more the "
+        "feature pushes the output up (toward the class named in the title, or toward a "
+        "higher class); - = high values push it down; near 0 = no monotonic direction "
+        "(effect absent, or not monotonic); n/a = constant feature or SHAP value. It gives "
+        "the direction, not the size, of the effect: the rows are sorted by size.",
+    )
+
+
+def _class_color(display_position: int, n_classes: int):
+    """
+    Colour of a class in the stacked SHAP bar charts.
+
+    Same colour scale as shap's own multiclass bar chart, indexed by the
+    position of the class in display order, so that one class keeps the same
+    colour in the LOGO and StandardCV charts.
+
+    Arguments:
+        display_position: Position of the class in _class_display_order().
+        n_classes:        Number of classes.
+
+    Returns:
+        RGBA tuple.
+    """
+    from shap.plots import colors as shap_colors
+
+    return shap_colors.red_blue_circle(display_position / n_classes)
+
+
 def _sample_shap_evaluation_rows(
     n_rows: int,
     max_rows: int,
@@ -1429,13 +1676,16 @@ def _print_shap_method_block(
     class_names: List[str],
     strategy: str,
     explained_samples_lines: List[str],
+    class_order: Optional[list] = None,
 ) -> None:
     """
     Print what the SHAP figures that follow represent and how they are computed.
 
     Covers the explainer and its algorithm, the model output being explained
     (its unit depends on the model), what one SHAP value means, how to read its
-    sign, what a class figure means, and which samples are explained.
+    sign, what a class figure means, why no beeswarm averages the classes, the
+    expected class rank when the classes are ordered, and which samples are
+    explained.
 
     Arguments:
         model_name:              One of ALLOWED_MODEL_NAMES.
@@ -1445,8 +1695,10 @@ def _print_shap_method_block(
         strategy:                "SingleMito" or "Bags".
         explained_samples_lines: Evaluation-specific lines (LOGO or StandardCV)
                                  describing which samples are explained.
+        class_order:             ml_config["shap_class_order"], or None.
     """
     explainer_type = _get_shap_explainer_type(model_name)
+    output_is_probability = _shap_output_is_probability(model_name, task_type)
 
     if explainer_type == "TreeExplainer":
         method_text = (
@@ -1470,7 +1722,7 @@ def _print_shap_method_block(
 
     if task_type == "regression":
         output_text = f"predicted '{target_obs_column}', in its own unit."
-    elif explainer_type == "KernelExplainer" or model_name in ("RandomForest", "ExtraTrees"):
+    elif output_is_probability:
         output_text = "predicted probability of each class (between 0 and 1)."
     else:
         # XGBoost, GradientBoosting and logistic regression are explained before
@@ -1520,8 +1772,53 @@ def _print_shap_method_block(
             "Class figures",
             "a class figure explains the output for that class on ALL explained samples, "
             "whatever their true class. It is not restricted to samples of that class. "
-            "'Global' figures average the classes.",
+            "The all-classes bar chart and feature-group figure combine the classes "
+            "through absolute values, which do not cancel out.",
         )
+        if output_is_probability:
+            no_global_text = (
+                "the class probabilities add up to 1 for every sample, so the exact SHAP "
+                "values of one feature add up to 0 over the classes: their signed mean is 0 "
+                "and shows nothing. The beeswarms are drawn per class."
+            )
+            if explainer_type == "KernelExplainer":
+                no_global_text += (
+                    " (KernelSHAP keeps at most 10 features per sample and class, shap's "
+                    "default, so its sums depart from 0 by approximation error only.)"
+                )
+        else:
+            no_global_text = (
+                "the log-odds of different classes share no common reference (adding the "
+                "same number to every class leaves the probabilities unchanged), so a "
+                "signed mean over the classes has no meaning. The beeswarms are drawn per "
+                "class."
+            )
+        _print_labelled_paragraph("No global beeswarm", no_global_text)
+    if class_order is not None:
+        if task_type == "regression":
+            rank_text = "ml_config['shap_class_order'] is not used for regression."
+        elif is_binary:
+            rank_text = (
+                "ml_config['shap_class_order'] is not used for two classes: the beeswarm "
+                f"of class '{class_names[1]}' already reads toward that class."
+            )
+        elif not output_is_probability:
+            rank_text = (
+                f"not drawn: {model_name} is explained on the log-odds scale, and a "
+                "weighted sum of log-odds is not an expected rank. Models explained on "
+                "probabilities: RandomForest, ExtraTrees, MLP, SVM, KNeighbors, GaussianNB."
+            )
+        else:
+            order_text = " < ".join(str(class_value) for class_value in class_order)
+            rank_text = (
+                f"classes ordered {order_text} (ml_config['shap_class_order']), ranks 0 to "
+                f"{len(class_order) - 1}. Expected rank = sum over classes of rank x "
+                "probability. SHAP values are additive, so the SHAP value of the expected "
+                "rank = sum over classes of rank x class SHAP value (no extra computation). "
+                "Right of 0 = pushes toward a higher class. Assumes equal steps between "
+                "neighbouring classes."
+            )
+        _print_labelled_paragraph("Expected rank", rank_text)
     for line_index, explained_line in enumerate(explained_samples_lines):
         _print_labelled_paragraph("Samples explained" if line_index == 0 else "", explained_line)
 
@@ -2207,6 +2504,7 @@ def _plot_logo_shap_bar(
     max_display: int = DEFAULT_SHAP_MAX_DISPLAY,
     show_per_class: bool = False,
     species_label: str = "",
+    class_order: Optional[list] = None,
 ) -> None:
     """
     Plot normalised mean |SHAP| importance averaged across LOGO folds.
@@ -2217,12 +2515,14 @@ def _plot_logo_shap_bar(
     left out (no "Sum of N other features" bar), so the chart shows the same
     features as the beeswarm.
 
-    For multiclass models a single global chart is produced first (mean |SHAP|
-    across all classes) — this answers "which features matter most overall?".
-    When show_per_class=True, one additional chart per class is appended.
+    For multiclass models an all-classes chart is produced first: one stacked
+    bar per feature, one segment per class (class importance divided by the
+    number of classes), so the bar length is the mean over classes and the
+    ranking answers "which features matter most overall?" (ADR-026). When
+    show_per_class=True, one additional chart per class is appended.
 
     For binary classification or regression (one class vector): only one chart
-    is produced (the global chart and the single-class chart are identical).
+    is produced.
 
     Arguments:
         averaged_importance: List of 1D arrays (n_features,), one per class,
@@ -2234,8 +2534,11 @@ def _plot_logo_shap_bar(
         target_obs_column:   Prediction target column name for the plot title.
         max_display:         Number of top features drawn per chart.
         show_per_class:      When True, plot one additional chart per class after
-                             the global chart (default False).
+                             the all-classes chart (default False).
         species_label:       Species line shown at the top of the title.
+        class_order:         ml_config["shap_class_order"] (lowest class first):
+                             order of the segments and of the per-class charts.
+                             None = model order.
     """
     import matplotlib.pyplot as plt
 
@@ -2268,7 +2571,9 @@ def _plot_logo_shap_bar(
         )
         _print_labelled_paragraph(
             "Charts",
-            f"'Global' = mean of the per-class importance vectors.{per_class_text}",
+            "'All classes' = one stacked bar per feature, one coloured segment per class "
+            "(the class importance divided by the number of classes): the bar length is "
+            f"the mean of the per-class importance vectors.{per_class_text}",
         )
 
     species_prefix = f"{species_label}\n" if species_label else ""
@@ -2304,18 +2609,52 @@ def _plot_logo_shap_bar(
         plt.show()
 
     if is_multiclass:
-        # Global chart: average |SHAP| across all classes → one unified ranking.
-        # This answers "which features matter most for discriminating any class?"
-        global_importance = np.mean(np.stack(averaged_importance), axis=0)
-        all_class_labels = ", ".join(class_names) if class_names else "all classes"
-        _draw_bar(global_importance, f"Global (mean across: {all_class_labels})")
+        class_labels = [
+            class_names[class_index] if class_names and class_index < len(class_names)
+            else f"Class {class_index}"
+            for class_index in range(len(averaged_importance))
+        ]
+        display_order = _class_display_order(class_order, class_labels)
+        n_classes = len(averaged_importance)
+
+        # All-classes chart: one stacked bar per feature. Each segment is the class
+        # importance divided by the number of classes, so the total is the mean over
+        # classes: |SHAP| values do not cancel, unlike a signed mean (ADR-026).
+        class_segments = np.stack(averaged_importance) / n_classes   # (n_classes, n_features)
+        total_importance = class_segments.sum(axis=0)
+        # barh draws the first bar at the bottom: reverse so the most important
+        # feature is at the top of the chart.
+        top_indices = np.argsort(total_importance)[::-1][:n_shown][::-1]
+        top_names = feature_names_array[top_indices]
+
+        fig, ax = plt.subplots(figsize=(8, max(4, len(top_names) * 0.4 + 1)))
+        left_edges = np.zeros(len(top_indices))
+        for display_position, class_index in enumerate(display_order):
+            segment_lengths = class_segments[class_index, top_indices]
+            ax.barh(
+                top_names, segment_lengths, left=left_edges,
+                color=_class_color(display_position, n_classes),
+                label=class_labels[class_index],
+            )
+            left_edges = left_edges + segment_lengths
+        ax.set_xlabel("Normalised mean |SHAP| (averaged across folds and classes)")
+        ax.set_xlim(left=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.legend(title="Class", frameon=False, fontsize=8, loc="lower right")
+        stacked_labels = ", ".join(class_labels[class_index] for class_index in display_order)
+        ax.set_title(
+            f"SHAP Feature Importance (LOGO) — {_top_features_text(n_shown, n_features)}\n"
+            f"All classes (stacked: {stacked_labels})\n{title_suffix}",
+            fontsize=9,
+            pad=10,
+        )
+        plt.tight_layout()
+        plt.show()
 
         if show_per_class:
-            for class_idx, importance_vector in enumerate(averaged_importance):
-                class_label = (
-                    class_names[class_idx] if class_idx < len(class_names) else str(class_idx)
-                )
-                _draw_bar(importance_vector, class_label)
+            for class_index in display_order:
+                _draw_bar(averaged_importance[class_index], class_labels[class_index])
     else:
         # Binary or regression: global and per-class are the same — one chart only.
         binary_label = class_names[1] if len(class_names) > 1 else (class_names[0] if class_names else "")
@@ -2343,6 +2682,8 @@ def _draw_shap_beeswarm(
     feature_df: pd.DataFrame,
     max_display: int,
     title: str,
+    show_direction: bool = False,
+    x_label: Optional[str] = None,
 ) -> None:
     """
     Draw a SHAP beeswarm plot of the max_display most important features.
@@ -2355,11 +2696,15 @@ def _draw_shap_beeswarm(
     beeswarm covers every feature.
 
     Arguments:
-        sv:          2-D SHAP array (n_samples, n_features).
-        feature_df:  Original feature values (n_samples, n_features), used to colour
-                     beeswarm dots (red = high value, blue = low value).
-        max_display: Number of top features to draw.
-        title:       Figure suptitle.
+        sv:             2-D SHAP array (n_samples, n_features).
+        feature_df:     Original feature values (n_samples, n_features), used to colour
+                        beeswarm dots (red = high value, blue = low value).
+        max_display:    Number of top features to draw.
+        title:          Figure suptitle.
+        show_direction: When True, each feature label ends with the Spearman
+                        correlation between the feature's value and its SHAP value
+                        over the dots, e.g. "FSC-A__mean (ρ +0.81)" (ADR-026).
+        x_label:        Replaces shap's x-axis label when given.
     """
     import matplotlib.pyplot as plt
     import shap
@@ -2372,6 +2717,18 @@ def _draw_shap_beeswarm(
     n_features = sv.shape[1]
     n_shown = min(max_display, n_features)
 
+    if show_direction:
+        # The labels are the DataFrame column names: rename a copy so the caller's
+        # DataFrame keeps its plain feature names.
+        feature_correlations = _spearman_by_feature(sv, feature_df.to_numpy())
+        feature_df = feature_df.set_axis(
+            [
+                _label_with_direction(str(feature_name), correlation)
+                for feature_name, correlation in zip(feature_df.columns, feature_correlations)
+            ],
+            axis=1,
+        )
+
     # shap.summary_plot (legacy beeswarm) ranks features by mean |SHAP| and draws
     # only the top max_display of them, without any summary row.
     plt.figure()
@@ -2379,6 +2736,9 @@ def _draw_shap_beeswarm(
     fig = plt.gcf()
     for ax in fig.get_axes():
         ax.set_title("")
+    if x_label is not None:
+        # The first axes is the beeswarm itself; the colour bar comes after it.
+        fig.get_axes()[0].set_xlabel(x_label)
     fig.suptitle(f"{title}\n{_top_features_text(n_shown, n_features).capitalize()} (by mean |SHAP|)", fontsize=10)
     plt.subplots_adjust(top=0.86)
     plt.show()
@@ -2393,9 +2753,9 @@ def _draw_logo_shap_beeswarm(
     model_name: str,
     target_obs_column: str,
     max_display: int = DEFAULT_SHAP_MAX_DISPLAY,
-    show_per_class: bool = False,
     species_label: str = "",
     task_type: str = "classification",
+    class_order: Optional[list] = None,
 ) -> None:
     """
     Draw a beeswarm summary plot from LOGO out-of-fold SHAP values.
@@ -2405,10 +2765,13 @@ def _draw_logo_shap_beeswarm(
     Only the max_display most important features are drawn (no row summing
     the others).
 
-    For multiclass models a single global beeswarm is produced first (mean SHAP
-    across all classes, per sample per feature) so dot colour and position reflect
-    the average effect across all classes.  When show_per_class=True, one
-    additional beeswarm per class is appended.
+    Multiclass models get one beeswarm per class, always: no beeswarm averages
+    the signed SHAP values of the classes, since for probabilities they add up
+    to 0 (ADR-026). Each feature label ends with its Spearman direction
+    (ρ). When class_order is given and the model is explained on probabilities,
+    a beeswarm of the expected class rank is drawn first. The per-fold scaling
+    divides all classes of a fold by the same number, so the expected-rank
+    values share the unitless scale of the class beeswarms.
 
     Arguments:
         oof_shap:          List of 2D arrays (n_oof_samples, n_features), one per class,
@@ -2421,11 +2784,12 @@ def _draw_logo_shap_beeswarm(
         model_name:        Model name shown in the plot title.
         target_obs_column: Prediction target column name shown in the plot title.
         max_display:       Number of top features drawn per chart.
-        show_per_class:    When True, plot one additional beeswarm per class after
-                           the global beeswarm (default False).
         species_label:     Species line shown at the top of the title.
         task_type:         "classification" or "regression". Regression has no
                            class: the single beeswarm explains the predicted value.
+        class_order:       ml_config["shap_class_order"] (lowest class first), or
+                           None. Sets the order of the class beeswarms and adds the
+                           expected-rank beeswarm (multiclass only).
     """
     feature_df = pd.DataFrame(oof_features, columns=feature_names)
     is_multiclass = len(oof_shap) > 1
@@ -2460,33 +2824,49 @@ def _draw_logo_shap_beeswarm(
         "all of them.",
     )
     if is_multiclass:
+        class_labels = [
+            class_names[class_index] if class_names and class_index < len(class_names)
+            else f"Class {class_index}"
+            for class_index in range(len(oof_shap))
+        ]
+        display_order = _class_display_order(class_order, class_labels)
+        class_ranks = _expected_rank_class_ranks(
+            class_order, class_labels, _shap_output_is_probability(model_name, task_type)
+        )
+        rank_chart_text = (
+            "first the expected class rank (SHAP value = sum over classes of rank x class "
+            "SHAP value, same per-fold scale; right of 0 = pushes toward a higher class), "
+            "then "
+            if class_ranks is not None
+            else ""
+        )
         _print_labelled_paragraph(
             "Charts",
-            "'Global' = signed SHAP averaged over the classes (opposite effects on two "
-            "classes cancel out), then one beeswarm per class.",
+            f"{rank_chart_text}one beeswarm per class. No beeswarm averages the signed SHAP "
+            "values of the classes (see 'No global beeswarm' above).",
         )
+        _print_direction_paragraph()
 
-    if is_multiclass:
-        # Global beeswarm: mean signed SHAP across all classes per sample.
-        # Dot position = average influence direction; colour = feature value.
-        all_class_labels = ", ".join(class_names) if class_names else "all classes"
-        _draw_shap_beeswarm(
-            np.mean(np.stack(oof_shap), axis=0),
-            feature_df, max_display,
-            f"SHAP Beeswarm — Global (mean across: {all_class_labels})\n{title_prefix}",
-        )
-
-        # Per-class beeswarms: always shown for multiclass so each class's
-        # directional signal is readable without the cross-class averaging artefact.
-        for class_index, class_sv in enumerate(oof_shap):
-            class_label = (
-                class_names[class_index]
-                if class_names and class_index < len(class_names)
-                else f"Class {class_index}"
-            )
+        if class_ranks is not None:
+            order_text = " < ".join(class_labels[class_index] for class_index in display_order)
             _draw_shap_beeswarm(
-                class_sv, feature_df, max_display,
-                f"SHAP Beeswarm — Target class: {class_label}\n{title_prefix}",
+                _weight_by_class_rank(oof_shap, class_ranks),
+                feature_df, max_display,
+                f"SHAP Beeswarm — Expected class rank ({order_text})\n{title_prefix}",
+                show_direction=True,
+                x_label=(
+                    "SHAP value of the expected class rank, per-fold scale "
+                    "(right = toward a higher class)"
+                ),
+            )
+
+        # Per-class beeswarms: always drawn for multiclass, since they are the only
+        # signed view of each class (shap_per_class_plots does not apply to them).
+        for class_index in display_order:
+            _draw_shap_beeswarm(
+                oof_shap[class_index], feature_df, max_display,
+                f"SHAP Beeswarm — Target class: {class_labels[class_index]}\n{title_prefix}",
+                show_direction=True,
             )
     elif task_type == "regression":
         _draw_shap_beeswarm(
@@ -2690,6 +3070,13 @@ def _run_shap(
     Every chart draws the top ml_config["shap_max_display"] features only (no
     row summing the others); the feature-group figure covers every feature.
 
+    Multiclass models (ADR-026): the bar chart stacks the classes; one beeswarm
+    per class is always drawn, each feature label ending with its Spearman
+    direction (ρ); no beeswarm averages the signed SHAP values of the classes.
+    When ml_config["shap_class_order"] is set and the model is explained on
+    probabilities, a beeswarm of the expected class rank comes first, with a
+    console check that baseline + sum of its SHAP values = predicted expected rank.
+
     Explainer routing:
       TreeExplainer   → RandomForest, XGBoost, ExtraTrees, GradientBoosting (exact, fast)
       LinearExplainer → ElasticNet (exact, fast)
@@ -2733,6 +3120,7 @@ def _run_shap(
     waterfall_index = ml_config.get("shap_waterfall_sample_index", 0)
     shap_per_class_plots = ml_config.get("shap_per_class_plots", False)
     max_display = ml_config.get("shap_max_display", DEFAULT_SHAP_MAX_DISPLAY)
+    class_order = ml_config.get("shap_class_order")
 
     explainer_type = _get_shap_explainer_type(model_name)
     _print_shap_method_block(
@@ -2746,6 +3134,7 @@ def _run_shap(
             test_size=ml_config.get("test_size", 0.2),
             n_test_samples=X_test.shape[0],
         ),
+        class_order=class_order,
     )
 
     if explainer_type == "TreeExplainer":
@@ -2797,6 +3186,25 @@ def _run_shap(
     else:
         shap_matrix = shap_values
 
+    # Multiclass: one 2D array per class in model order, the class labels, and
+    # the order in which the figures show the classes (ml_config["shap_class_order"]
+    # when set, model order otherwise).
+    multiclass_arrays: List[np.ndarray] = []
+    class_labels: List[str] = []
+    display_order: List[int] = []
+    if is_multiclass:
+        multiclass_arrays = (
+            [np.asarray(class_array) for class_array in shap_matrix]
+            if isinstance(shap_matrix, list)
+            else [shap_matrix[:, :, class_index] for class_index in range(shap_matrix.shape[2])]
+        )
+        class_labels = [
+            class_names[class_index] if class_names and class_index < len(class_names)
+            else f"Class {class_index}"
+            for class_index in range(len(multiclass_arrays))
+        ]
+        display_order = _class_display_order(class_order, class_labels)
+
     species_prefix = f"{species_label}\n" if species_label else ""
     shap_title_prefix = f"{species_prefix}{model_name} | {evaluation_strategy} | Target: {target_obs_column}"
     n_features = len(feature_names)
@@ -2818,7 +3226,8 @@ def _run_shap(
         "Computed as",
         "mean |SHAP| of each feature over the explained test samples, in the unit of the "
         "explained output (no normalisation). Multiclass: one coloured segment per class, "
-        "stacked, so the bar length is the sum over classes.",
+        "stacked, so the bar length is the sum over classes (|SHAP| values do not cancel "
+        "out).",
     )
     _print_labelled_paragraph(
         "How to read",
@@ -2836,16 +3245,31 @@ def _run_shap(
         "Colour",
         "value of the feature for that sample (red = high, blue = low).",
     )
+    expected_rank_ranks: Optional[np.ndarray] = None
     if is_multiclass:
+        expected_rank_ranks = _expected_rank_class_ranks(
+            class_order, class_labels, _shap_output_is_probability(model_name, task_type)
+        )
+        rank_chart_text = (
+            "first the expected class rank (SHAP value = sum over classes of rank x class "
+            "SHAP value, in rank units; right of 0 = pushes toward a higher class), then "
+            if expected_rank_ranks is not None
+            else ""
+        )
         _print_labelled_paragraph(
             "Charts",
-            "'Global' = signed SHAP averaged over the classes (opposite effects on two "
-            "classes cancel out), then one beeswarm per class.",
+            f"{rank_chart_text}one beeswarm per class. No beeswarm averages the signed SHAP "
+            "values of the classes (see 'No global beeswarm' above).",
         )
+        _print_direction_paragraph()
 
     # ---------------------------------------------------------------
     # Plot 1: Bar chart — mean(|SHAP|) overview, all classes at once.
     # ---------------------------------------------------------------
+    # Multiclass: class_inds fixes the stacking order (display order), so that
+    # shap colours each class by its display position, like the LOGO chart
+    # (_class_color). Without it, shap stacks and colours the classes by
+    # decreasing importance, and a class could change colour between runs.
     plt.figure()
     shap.summary_plot(
         shap_matrix,
@@ -2853,6 +3277,7 @@ def _run_shap(
         plot_type="bar",
         max_display=n_shown,
         class_names=class_names if is_multiclass else None,
+        class_inds=list(display_order) if is_multiclass else None,
         show=False,
     )
     # SHAP may label legend entries "Class 0", "Class 1" etc. in older versions.
@@ -2884,23 +3309,11 @@ def _run_shap(
 
     # Per-class bar charts (one figure per class) when shap_per_class_plots=True.
     if is_multiclass and shap_per_class_plots:
-        n_classes_bar = (
-            len(shap_matrix) if isinstance(shap_matrix, list) else shap_matrix.shape[2]
-        )
-        for class_index in range(n_classes_bar):
-            class_label = (
-                class_names[class_index]
-                if class_names and class_index < len(class_names)
-                else f"Class {class_index}"
-            )
-            class_sv = (
-                shap_matrix[class_index]
-                if isinstance(shap_matrix, list)
-                else shap_matrix[:, :, class_index]
-            )
+        for class_index in display_order:
+            class_label = class_labels[class_index]
             plt.figure()
             shap.summary_plot(
-                class_sv,
+                multiclass_arrays[class_index],
                 feature_array,
                 plot_type="bar",
                 max_display=n_shown,
@@ -2922,8 +3335,11 @@ def _run_shap(
     # ---------------------------------------------------------------
     # Summary beeswarm/dot plot — one figure per class.
     #
-    # Multi-class  → one beeswarm per class so each is readable and the title
-    #               never collides with SHAP's feature-value colorbar.
+    # Multi-class  → one beeswarm per class, always, so each is readable and the
+    #               title never collides with SHAP's feature-value colorbar. No
+    #               beeswarm averages the signed SHAP values of the classes: for
+    #               probabilities they add up to 0 (ADR-026). The expected class
+    #               rank comes first when the classes are ordered.
     # Binary       → single beeswarm for the positive class (class index 1),
     #               with the class name embedded in the title.
     # The High→Low feature-value colorbar on the right is rendered by SHAP
@@ -2931,35 +3347,38 @@ def _run_shap(
     # Only the top max_display features are drawn (_draw_shap_beeswarm).
 
     if is_multiclass:
-        # Global beeswarm (mean SHAP across all classes) — always shown.
-        global_sv = (
-            np.mean(np.stack(shap_matrix), axis=0)
-            if isinstance(shap_matrix, list)
-            else np.mean(shap_matrix, axis=2)
-        )
-        _draw_shap_beeswarm(
-            global_sv, feature_array, max_display,
-            f"SHAP Beeswarm — Global (mean across all classes)\n{shap_title_prefix}",
-        )
-        # Per-class beeswarms: always shown for multiclass so each class's
-        # directional signal is readable without the cross-class averaging artefact.
-        n_classes_bee = (
-            len(shap_matrix) if isinstance(shap_matrix, list) else shap_matrix.shape[2]
-        )
-        for class_index in range(n_classes_bee):
-            class_label = (
-                class_names[class_index]
-                if class_names and class_index < len(class_names)
-                else f"Class {class_index}"
-            )
-            class_shap_values = (
-                shap_matrix[class_index]
-                if isinstance(shap_matrix, list)
-                else shap_matrix[:, :, class_index]
-            )
+        if expected_rank_ranks is not None:
+            expected_rank_shap = _weight_by_class_rank(multiclass_arrays, expected_rank_ranks)
+            # QC: SHAP additivity carries over to the expected rank, so
+            # baseline + sum of its SHAP values must equal the expected rank the
+            # model predicts. A gap would reveal a mismatch between SHAP arrays,
+            # probability columns and class ranks.
+            base_values = np.atleast_1d(np.asarray(explainer.expected_value, dtype=float))
+            if base_values.size == len(multiclass_arrays) and hasattr(model, "predict_proba"):
+                expected_rank_base = float(_weight_by_class_rank(list(base_values), expected_rank_ranks))
+                predicted_expected_rank = model.predict_proba(X_test) @ expected_rank_ranks
+                additivity_gap = float(np.max(np.abs(
+                    expected_rank_base + expected_rank_shap.sum(axis=1) - predicted_expected_rank
+                )))
+                print(
+                    f"  [SHAP] Expected-rank check: baseline {expected_rank_base:.3f} + sum of "
+                    "SHAP values = predicted expected rank; largest difference "
+                    f"{additivity_gap:.1e} over {X_test.shape[0]} samples (0 expected)."
+                )
+            order_text = " < ".join(class_labels[class_index] for class_index in display_order)
             _draw_shap_beeswarm(
-                class_shap_values, feature_array, max_display,
-                f"SHAP Beeswarm — Target class: {class_label}\n{shap_title_prefix}",
+                expected_rank_shap, feature_array, max_display,
+                f"SHAP Beeswarm — Expected class rank ({order_text})\n{shap_title_prefix}",
+                show_direction=True,
+                x_label="SHAP value of the expected class rank (right = toward a higher class)",
+            )
+        # Per-class beeswarms: always drawn for multiclass, since they are the only
+        # signed view of each class (shap_per_class_plots does not apply to them).
+        for class_index in display_order:
+            _draw_shap_beeswarm(
+                multiclass_arrays[class_index], feature_array, max_display,
+                f"SHAP Beeswarm — Target class: {class_labels[class_index]}\n{shap_title_prefix}",
+                show_direction=True,
             )
     else:
         # Binary classification or regression.
@@ -2977,11 +3396,7 @@ def _run_shap(
     # and by bag statistic (grouped SHAP, ADR-025).
     # ---------------------------------------------------------------
     if is_multiclass:
-        group_class_arrays = (
-            [np.asarray(class_array) for class_array in shap_matrix]
-            if isinstance(shap_matrix, list)
-            else [shap_matrix[:, :, class_index] for class_index in range(shap_matrix.shape[2])]
-        )
+        group_class_arrays = multiclass_arrays
     else:
         single_output_matrix = np.asarray(shap_matrix)
         if single_output_matrix.ndim == 3:

@@ -75,13 +75,22 @@ from mito_marker.analysis.ml_pipeline import (
     _build_fold_shap_explainer,
     _build_model,
     _describe_logo_shap_samples,
+    _class_display_order,
+    _draw_logo_shap_beeswarm,
     _draw_shap_beeswarm,
     _draw_shap_waterfall,
+    _expected_rank_class_ranks,
+    _label_with_direction,
     _normalize_shap_to_importance,
     _plot_logo_shap_bar,
     _print_shap_method_block,
+    _run_shap,
     _sample_shap_evaluation_rows,
     _select_bag_features_pipeline,
+    _shap_output_is_probability,
+    _spearman_by_feature,
+    _validate_shap_class_order,
+    _weight_by_class_rank,
     get_sfc_feature_subsets,
     run_feature_subset_challenge,
     run_ml_analysis,
@@ -1506,3 +1515,465 @@ class TestShapGroupSharesInResults:
         titles = [figure.get_suptitle() for figure in figures_kept_open]
         assert any("Top 4 of 8 features" in title for title in titles)
         assert not any("Sum of" in title for title in titles)
+
+
+# ---------------------------------------------------------------------------
+# Tests: multiclass SHAP views (ADR-026) — no signed mean over classes, stacked
+# bar, expected class rank for ordered classes, Spearman direction in labels.
+# Synthetic data only.
+# ---------------------------------------------------------------------------
+
+
+import mito_marker.analysis.ml_pipeline as ml_pipeline_module  # noqa: E402
+from mito_marker.analysis.ml_pipeline import _extract_shap_as_class_arrays  # noqa: E402
+
+_SMALL_MLP_PARAMS = {"hidden_layer_sizes": (16,), "max_iter": 500}
+
+
+def _three_class_matrix(n_samples: int = 150, n_features: int = 5, seed: int = 0):
+    """Features + ordered integer classes 0 < 1 < 2 driven by features 0 and 1."""
+    rng = np.random.default_rng(seed)
+    feature_matrix = rng.normal(size=(n_samples, n_features))
+    class_score = feature_matrix[:, 0] + 0.5 * feature_matrix[:, 1]
+    return feature_matrix, np.digitize(class_score, [-0.5, 0.5])
+
+
+def _fit_quietly(model, feature_matrix: np.ndarray, labels: np.ndarray):
+    """Fit a model, hiding convergence warnings of the small test MLP."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model.fit(feature_matrix, labels)
+    return model
+
+
+def _make_three_class_anndata() -> anndata.AnnData:
+    """6 subjects × 30 obs, age_group Young / Middle / Old (2 subjects each), feature_0 follows age."""
+    test_anndata = _make_test_anndata(n_obs=180, n_vars=5, n_subjects=6)
+    subject_ids = test_anndata.obs["subject_ID"].to_numpy()
+    class_by_subject = {"S00": "Young", "S01": "Young", "S02": "Middle", "S03": "Middle",
+                        "S04": "Old", "S05": "Old"}
+    age_group = np.array([class_by_subject[subject] for subject in subject_ids])
+    test_anndata.obs["age_group"] = age_group
+    shift = np.select([age_group == "Young", age_group == "Middle"], [0.0, 1.0], default=2.0)
+    test_anndata.X[:, 0] = test_anndata.X[:, 0] + shift.astype(np.float32)
+    return test_anndata
+
+
+def _sum_zero_class_arrays(n_samples: int = 40, n_features: int = 6, seed: int = 3):
+    """Three SHAP-like arrays that add up to 0 over the classes, like probability SHAP values."""
+    rng = np.random.default_rng(seed)
+    first, second = rng.normal(size=(2, n_samples, n_features))
+    return [first, second, -(first + second)]
+
+
+@pytest.fixture
+def recorded_beeswarms(monkeypatch):
+    """Replace _draw_shap_beeswarm by a recorder: one dict per beeswarm the code asks for."""
+    calls = []
+
+    def record(sv, feature_df, max_display, title, show_direction=False, x_label=None):
+        calls.append({
+            "sv": np.asarray(sv), "title": title,
+            "show_direction": show_direction, "x_label": x_label,
+        })
+
+    monkeypatch.setattr(ml_pipeline_module, "_draw_shap_beeswarm", record)
+    return calls
+
+
+class TestMulticlassShapSumsToZero:
+    @pytest.mark.parametrize("model_name", ["MLP", "RandomForest"])
+    def test_probability_shap_adds_up_to_zero_over_classes(self, model_name):
+        """Why there is no signed global beeswarm: its values are all 0 for probabilities."""
+        pytest.importorskip("shap")
+        feature_matrix, labels = _three_class_matrix()
+        model = _fit_quietly(
+            _build_model(model_name, "classification", _SMALL_MLP_PARAMS if model_name == "MLP"
+                         else {"n_estimators": 20}, 0),
+            feature_matrix, labels,
+        )
+        explainer, _ = _build_fold_shap_explainer(model, model_name, feature_matrix, "classification")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            class_arrays = _extract_shap_as_class_arrays(explainer.shap_values(feature_matrix[:10]))
+
+        assert _shap_output_is_probability(model_name, "classification")
+        assert len(class_arrays) == 3
+        # 5 features: KernelSHAP keeps every feature (its default keeps at most 10),
+        # so the estimates are exact Shapley values and their sum is 0 to rounding.
+        np.testing.assert_allclose(np.sum(class_arrays, axis=0), 0.0, atol=1e-8)
+        assert np.abs(class_arrays[0]).max() > 1e-3
+
+    @pytest.mark.parametrize("model_name", ["XGBoost", "GradientBoosting", "ElasticNet"])
+    def test_log_odds_models_are_not_probability_outputs(self, model_name):
+        assert not _shap_output_is_probability(model_name, "classification")
+
+    def test_regression_is_not_a_probability_output(self):
+        assert not _shap_output_is_probability("MLP", "regression")
+
+
+class TestNoSignedGlobalBeeswarm:
+    _CLASS_NAMES = ["Middle", "Old", "Young"]   # model order (sorted)
+
+    def _draw(self, oof_shap, class_order=None, model_name="MLP", task_type="classification",
+              class_names=None):
+        n_features = oof_shap[0].shape[1]
+        _draw_logo_shap_beeswarm(
+            oof_shap=oof_shap,
+            oof_features=np.random.default_rng(0).normal(size=oof_shap[0].shape),
+            feature_names=[f"F{j}" for j in range(n_features)],
+            n_folds_used=4,
+            class_names=self._CLASS_NAMES if class_names is None else class_names,
+            model_name=model_name,
+            target_obs_column="age_group",
+            task_type=task_type,
+            class_order=class_order,
+        )
+
+    def test_logo_multiclass_draws_one_beeswarm_per_class_only(self, recorded_beeswarms):
+        class_arrays = _sum_zero_class_arrays()
+
+        self._draw(class_arrays)
+
+        assert len(recorded_beeswarms) == 3
+        assert [call["title"].split("\n")[0] for call in recorded_beeswarms] == [
+            "SHAP Beeswarm — Target class: Middle",
+            "SHAP Beeswarm — Target class: Old",
+            "SHAP Beeswarm — Target class: Young",
+        ]
+        assert not any("Global" in call["title"] for call in recorded_beeswarms)
+        signed_mean = np.mean(np.stack(class_arrays), axis=0)
+        assert not any(np.allclose(call["sv"], signed_mean) for call in recorded_beeswarms)
+        assert all(call["show_direction"] for call in recorded_beeswarms)
+
+    def test_logo_ordered_classes_add_the_expected_rank_first(self, recorded_beeswarms):
+        class_arrays = _sum_zero_class_arrays()
+
+        self._draw(class_arrays, class_order=["Young", "Middle", "Old"])
+
+        assert len(recorded_beeswarms) == 4
+        first_call = recorded_beeswarms[0]
+        assert first_call["title"].startswith("SHAP Beeswarm — Expected class rank (Young < Middle < Old)")
+        assert "higher class" in first_call["x_label"]
+        # Model order Middle, Old, Young -> ranks 1, 2, 0.
+        np.testing.assert_allclose(first_call["sv"], 1 * class_arrays[0] + 2 * class_arrays[1])
+        # The class beeswarms follow the class order.
+        assert [call["title"].split("\n")[0] for call in recorded_beeswarms[1:]] == [
+            "SHAP Beeswarm — Target class: Young",
+            "SHAP Beeswarm — Target class: Middle",
+            "SHAP Beeswarm — Target class: Old",
+        ]
+
+    def test_logo_log_odds_model_gets_no_expected_rank(self, recorded_beeswarms):
+        self._draw(_sum_zero_class_arrays(), class_order=["Young", "Middle", "Old"],
+                   model_name="ElasticNet")
+
+        assert len(recorded_beeswarms) == 3
+        assert not any("Expected class rank" in call["title"] for call in recorded_beeswarms)
+
+    def test_logo_binary_unchanged(self, recorded_beeswarms):
+        binary_array = np.random.default_rng(1).normal(size=(30, 4))
+
+        self._draw([binary_array], class_order=["Young", "Old"], class_names=["Old", "Young"])
+
+        assert len(recorded_beeswarms) == 1
+        assert recorded_beeswarms[0]["title"].startswith("Class: Young")
+        assert recorded_beeswarms[0]["show_direction"] is False
+        np.testing.assert_array_equal(recorded_beeswarms[0]["sv"], binary_array)
+
+    def test_logo_regression_unchanged(self, recorded_beeswarms):
+        regression_array = np.random.default_rng(2).normal(size=(30, 4))
+
+        self._draw([regression_array], model_name="RandomForest", task_type="regression",
+                   class_names=[])
+
+        assert len(recorded_beeswarms) == 1
+        assert recorded_beeswarms[0]["title"].startswith("Predicted: age_group")
+        assert recorded_beeswarms[0]["show_direction"] is False
+
+
+class TestRunShapMulticlass:
+    def _run(self, model_name, class_order=None, task_type="classification", n_classes=3):
+        feature_matrix, labels = _three_class_matrix(n_samples=180)
+        if task_type == "regression":
+            labels = feature_matrix[:, 0] * 2.0
+        elif n_classes == 2:
+            labels = (labels > 0).astype(int)
+        model_params = _SMALL_MLP_PARAMS if model_name == "MLP" else (
+            {"n_estimators": 20} if model_name == "RandomForest" else {}
+        )
+        model = _fit_quietly(_build_model(model_name, task_type, model_params, 0),
+                             feature_matrix[:120], labels[:120])
+        config = get_default_ml_config()
+        config.update({"task_type": task_type, "model_name": model_name,
+                       "shap_class_order": class_order})
+        class_names = (
+            {3: ["Low", "Mid", "High"], 2: ["Low", "High"]}[n_classes]
+            if task_type == "classification" else None
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return _run_shap(
+                model=model, model_name=model_name,
+                X_train=feature_matrix[:120], X_test=feature_matrix[120:],
+                feature_names=[f"F{j}" for j in range(feature_matrix.shape[1])],
+                ml_config=config, class_names=class_names,
+                evaluation_strategy="StandardCV", target_obs_column="age_group",
+            )
+
+    @pytest.mark.parametrize("model_name", ["MLP", "RandomForest"])
+    def test_no_signed_global_beeswarm(self, model_name, recorded_beeswarms, figures_kept_open):
+        pytest.importorskip("shap")
+        self._run(model_name)
+
+        assert len(recorded_beeswarms) == 3
+        assert all("Target class" in call["title"] for call in recorded_beeswarms)
+        assert not any("Global" in call["title"] for call in recorded_beeswarms)
+
+    @pytest.mark.parametrize("model_name", ["MLP", "RandomForest"])
+    def test_expected_rank_is_additive(self, model_name, recorded_beeswarms, figures_kept_open, capsys):
+        pytest.importorskip("shap")
+        self._run(model_name, class_order=["Low", "Mid", "High"])
+
+        assert len(recorded_beeswarms) == 4
+        assert "Expected class rank (Low < Mid < High)" in recorded_beeswarms[0]["title"]
+        console_output = " ".join(capsys.readouterr().out.split())
+        assert "Expected-rank check" in console_output
+        largest_gap = float(console_output.split("largest difference ")[1].split(" ")[0])
+        assert largest_gap < 1e-8
+
+    def test_log_odds_model_draws_no_expected_rank(self, recorded_beeswarms, figures_kept_open, capsys):
+        pytest.importorskip("shap")
+        self._run("ElasticNet", class_order=["Low", "Mid", "High"])
+
+        assert len(recorded_beeswarms) == 3
+        console_output = " ".join(capsys.readouterr().out.split())
+        assert "not drawn: ElasticNet is explained on the log-odds scale" in console_output
+
+    def test_stacked_bar_is_drawn(self, figures_kept_open):
+        pytest.importorskip("shap")
+        self._run("RandomForest", class_order=["Low", "Mid", "High"])
+
+        bar_figure = next(figure for figure in figures_kept_open if "All classes" in figure.get_suptitle())
+        legend_texts = [text.get_text() for text in bar_figure.axes[0].get_legend().get_texts()]
+        assert legend_texts == ["Low", "Mid", "High"]
+
+    def test_binary_unchanged(self, recorded_beeswarms, figures_kept_open):
+        pytest.importorskip("shap")
+        self._run("RandomForest", n_classes=2, class_order=["Low", "High"])
+
+        assert len(recorded_beeswarms) == 1
+        assert "Target class: High" in recorded_beeswarms[0]["title"]
+        assert recorded_beeswarms[0]["show_direction"] is False
+
+    def test_regression_unchanged(self, recorded_beeswarms, figures_kept_open):
+        pytest.importorskip("shap")
+        self._run("RandomForest", task_type="regression")
+
+        assert len(recorded_beeswarms) == 1
+        assert recorded_beeswarms[0]["show_direction"] is False
+
+
+class TestExpectedClassRank:
+    def test_rank_weighted_sum_and_additivity(self):
+        pytest.importorskip("shap")
+        feature_matrix, labels = _three_class_matrix()
+        text_labels = np.array(["Low", "Mid", "High"])[labels]
+        model = _fit_quietly(
+            _build_model("MLP", "classification", _SMALL_MLP_PARAMS, 0), feature_matrix, text_labels
+        )
+        model_class_names = [str(name) for name in model.classes_]     # High, Low, Mid
+        ranks = _expected_rank_class_ranks(["Low", "Mid", "High"], model_class_names, True)
+        np.testing.assert_array_equal(ranks, [2.0, 0.0, 1.0])
+
+        explainer, _ = _build_fold_shap_explainer(model, "MLP", feature_matrix, "classification")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            class_arrays = _extract_shap_as_class_arrays(explainer.shap_values(feature_matrix[:15]))
+        expected_rank_shap = _weight_by_class_rank(class_arrays, ranks)
+
+        # phi_E = sum_k rank_k x phi_k
+        np.testing.assert_allclose(expected_rank_shap, 2 * class_arrays[0] + 1 * class_arrays[2])
+        # Additivity: base_E + sum_j phi_E = predicted expected rank.
+        expected_rank_base = _weight_by_class_rank(list(explainer.expected_value), ranks)
+        predicted_expected_rank = model.predict_proba(feature_matrix[:15]) @ ranks
+        np.testing.assert_allclose(
+            expected_rank_base + expected_rank_shap.sum(axis=1), predicted_expected_rank, atol=1e-8
+        )
+        # Exact SHAP values add up to 0 over classes: shifting every rank by 1 leaves phi_E unchanged.
+        np.testing.assert_allclose(_weight_by_class_rank(class_arrays, ranks + 1.0), expected_rank_shap,
+                                   atol=1e-8)
+
+    def test_no_ranks_for_log_odds_binary_or_no_order(self):
+        names = ["Middle", "Old", "Young"]
+        assert _expected_rank_class_ranks(["Young", "Middle", "Old"], names, False) is None
+        assert _expected_rank_class_ranks(None, names, True) is None
+        assert _expected_rank_class_ranks(["Young", "Old"], ["Old", "Young"], True) is None
+
+    def test_display_order(self):
+        assert _class_display_order(["Young", "Middle", "Old"], ["Middle", "Old", "Young"]) == [2, 0, 1]
+        assert _class_display_order(None, ["Middle", "Old", "Young"]) == [0, 1, 2]
+        # Integer classes are compared as text.
+        assert _class_display_order([3, 1, 2], ["1", "2", "3"]) == [2, 0, 1]
+
+
+class TestInvalidClassOrder:
+    def test_missing_class(self):
+        with pytest.raises(ValueError, match=r"Missing\s+: \['Middle'\]"):
+            _validate_shap_class_order(["Young", "Old"], ["Middle", "Old", "Young"])
+
+    def test_unknown_class_lists_both(self):
+        with pytest.raises(ValueError) as raised:
+            _validate_shap_class_order(["Young", "Middle", "Olde"], ["Middle", "Old", "Young"])
+        message = str(raised.value)
+        assert "Not a class      : ['Olde']" in message
+        assert "Missing          : ['Old']" in message
+        assert "Target classes   : ['Middle', 'Old', 'Young']" in message
+
+    def test_class_named_twice(self):
+        with pytest.raises(ValueError, match="Named twice"):
+            _validate_shap_class_order(["Young", "Old", "Old", "Middle"], ["Middle", "Old", "Young"])
+
+    def test_run_ml_analysis_stops_before_training(self, capsys):
+        config = _base_classification_config()
+        config["compute_shap"] = True
+        config["shap_class_order"] = ["Young", "Middle", "Olde"]
+
+        with pytest.raises(ValueError, match="shap_class_order"):
+            run_ml_analysis(_make_three_class_anndata(), ml_config=config)
+
+        assert "Training model" not in capsys.readouterr().out
+
+
+class TestSpearmanDirection:
+    def test_sign_on_monotone_features(self):
+        rng = np.random.default_rng(0)
+        feature_values = rng.normal(size=(50, 4))
+        feature_values[:, 3] = 7.0                               # constant feature
+        shap_matrix = np.column_stack([
+            2.0 * feature_values[:, 0],                          # increasing
+            -feature_values[:, 1] ** 3,                          # decreasing, non-linear
+            rng.normal(size=50),                                 # unrelated
+            rng.normal(size=50),
+        ])
+
+        correlations = _spearman_by_feature(shap_matrix, feature_values)
+
+        assert correlations[0] == pytest.approx(1.0)
+        assert correlations[1] == pytest.approx(-1.0)
+        from scipy.stats import spearmanr
+        assert correlations[2] == pytest.approx(spearmanr(feature_values[:, 2], shap_matrix[:, 2]).statistic)
+        assert np.isnan(correlations[3])
+
+    def test_constant_shap_gives_nan(self):
+        feature_values = np.arange(20, dtype=float).reshape(10, 2)
+        assert np.isnan(_spearman_by_feature(np.zeros((10, 2)), feature_values)).all()
+
+    def test_labels(self):
+        assert _label_with_direction("FSC-A__mean", 0.8123) == "FSC-A__mean (ρ +0.81)"
+        assert _label_with_direction("FSC-A__mean", -0.456) == "FSC-A__mean (ρ -0.46)"
+        assert _label_with_direction("FSC-A__mean", -0.001) == "FSC-A__mean (ρ +0.00)"
+        assert _label_with_direction("FSC-A__mean", float("nan")) == "FSC-A__mean (ρ n/a)"
+
+    def test_beeswarm_labels_carry_the_direction(self, figures_kept_open):
+        pytest.importorskip("shap")
+        rng = np.random.default_rng(4)
+        feature_values = pd.DataFrame(rng.normal(size=(40, 3)), columns=["F0", "F1", "F2"])
+        shap_matrix = np.column_stack([3.0 * feature_values["F0"], -feature_values["F1"],
+                                       np.zeros(40)])
+
+        _draw_shap_beeswarm(shap_matrix, feature_values, 15, "Test beeswarm", show_direction=True,
+                            x_label="Custom axis")
+
+        axis = figures_kept_open[-1].axes[0]
+        labels = {label.get_text() for label in axis.get_yticklabels()}
+        assert {"F0 (ρ +1.00)", "F1 (ρ -1.00)", "F2 (ρ n/a)"} == labels
+        assert axis.get_xlabel() == "Custom axis"
+        # The caller's DataFrame keeps its plain names.
+        assert list(feature_values.columns) == ["F0", "F1", "F2"]
+
+
+class TestLogoStackedBar:
+    _IMPORTANCE = [
+        np.array([0.40, 0.30, 0.10, 0.10, 0.05, 0.05]),   # Middle
+        np.array([0.10, 0.20, 0.40, 0.10, 0.10, 0.10]),   # Old
+        np.array([0.30, 0.10, 0.10, 0.30, 0.10, 0.10]),   # Young
+    ]
+
+    def _plot(self, show_per_class=False, class_order=None):
+        _plot_logo_shap_bar(
+            averaged_importance=self._IMPORTANCE, feature_names=[f"F{j}" for j in range(6)],
+            n_folds_used=4, class_names=["Middle", "Old", "Young"], model_name="MLP",
+            target_obs_column="age_group", max_display=4, show_per_class=show_per_class,
+            class_order=class_order,
+        )
+
+    def test_stacked_segments_add_up_to_the_mean_over_classes(self, figures_kept_open):
+        self._plot(class_order=["Young", "Middle", "Old"])
+
+        assert len(figures_kept_open) == 1
+        axis = figures_kept_open[0].axes[0]
+        assert len(axis.patches) == 4 * 3
+        legend_texts = [text.get_text() for text in axis.get_legend().get_texts()]
+        assert legend_texts == ["Young", "Middle", "Old"]
+        assert "All classes (stacked: Young, Middle, Old)" in axis.get_title()
+        # Right edge of each bar = mean importance over classes, top 4 features.
+        right_edges = {}
+        for patch in axis.patches:
+            row = round(patch.get_y() + patch.get_height() / 2, 6)
+            right_edges[row] = max(right_edges.get(row, 0.0), patch.get_x() + patch.get_width())
+        mean_importance = np.mean(np.stack(self._IMPORTANCE), axis=0)
+        np.testing.assert_allclose(sorted(right_edges.values()), sorted(np.sort(mean_importance)[-4:]))
+
+    def test_per_class_charts_follow_shap_per_class_plots(self, figures_kept_open):
+        self._plot(show_per_class=True)
+
+        assert len(figures_kept_open) == 1 + 3
+
+
+class TestMethodBlockMulticlass:
+    def _block_text(self, capsys, model_name, class_order=None):
+        _print_shap_method_block(
+            model_name=model_name, task_type="classification", target_obs_column="age_group",
+            class_names=["Middle", "Old", "Young"], strategy="Bags", explained_samples_lines=[],
+            class_order=class_order,
+        )
+        return " ".join(capsys.readouterr().out.split())
+
+    def test_probability_model_explains_the_zero_sum(self, capsys):
+        console_output = self._block_text(capsys, "MLP")
+        assert "No global beeswarm" in console_output
+        assert "add up to 0 over the classes" in console_output
+        assert "'Global' figures average the classes" not in console_output
+
+    def test_log_odds_model_explains_the_missing_reference(self, capsys):
+        console_output = self._block_text(capsys, "XGBoost")
+        assert "share no common reference" in console_output
+
+    def test_expected_rank_paragraph(self, capsys):
+        console_output = self._block_text(capsys, "RandomForest", class_order=["Young", "Middle", "Old"])
+        assert "classes ordered Young < Middle < Old" in console_output
+        console_output = self._block_text(capsys, "ElasticNet", class_order=["Young", "Middle", "Old"])
+        assert "not drawn: ElasticNet is explained on the log-odds scale" in console_output
+
+
+class TestRunMlAnalysisOrderedClasses:
+    @pytest.mark.parametrize("evaluation_strategy", ["StandardCV", "LOGO"])
+    def test_expected_rank_drawn_end_to_end(self, evaluation_strategy, recorded_beeswarms,
+                                            figures_kept_open):
+        pytest.importorskip("shap")
+        config = _base_classification_config()
+        config["compute_shap"] = True
+        config["evaluation_strategy"] = evaluation_strategy
+        config["model_params"] = {"n_estimators": 10, "max_depth": 3}
+        config["shap_class_order"] = ["Young", "Middle", "Old"]
+
+        run_ml_analysis(_make_three_class_anndata(), ml_config=config)
+
+        titles = [call["title"].split("\n")[0] for call in recorded_beeswarms]
+        assert titles == [
+            "SHAP Beeswarm — Expected class rank (Young < Middle < Old)",
+            "SHAP Beeswarm — Target class: Young",
+            "SHAP Beeswarm — Target class: Middle",
+            "SHAP Beeswarm — Target class: Old",
+        ]
