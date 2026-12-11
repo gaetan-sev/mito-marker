@@ -6,6 +6,17 @@ Install a release with `pip install git+https://github.com/gaetan-sev/mito-marke
 
 ## [Unreleased]
 
+### Changed
+- **Breaking** (SHAP values change; no code change needed): SHAP with KernelExplainer
+  (MLP, SVM, GaussianNB, KNeighbors), in LOGO and StandardCV, now estimates every
+  feature. shap's default `l1_reg="num_features(10)"` kept only the 10 strongest
+  features of each explained sample and set all others to 0, which hid most of the
+  model's use of bag features (hundreds of columns) and biased the feature-group
+  sums. The coalition sampling is now seeded (`[random_state, fold index]` in LOGO,
+  `random_state` in StandardCV), so the same run gives the same SHAP values;
+  numpy's global random state is restored afterwards. Tree and linear explainers
+  are unchanged (ADR-027).
+
 ## [0.7.0] — 2026-12-02
 
 Multiclass SHAP figures no longer draw the "Global" beeswarm, the mean over

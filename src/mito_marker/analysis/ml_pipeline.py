@@ -1652,6 +1652,53 @@ def _sample_shap_evaluation_rows(
     return np.sort(fold_rng.choice(n_rows, size=max_rows, replace=False))
 
 
+def _compute_shap_values(
+    explainer,
+    explainer_type: str,
+    rows_to_explain: np.ndarray,
+    seed_parts: List[int],
+):
+    """
+    Compute SHAP values with an explainer; for KernelExplainer, estimate every
+    feature and make the result reproducible.
+
+    KernelExplainer (MLP, SVM, GaussianNB, KNeighbors) estimates SHAP values from
+    random coalitions of features, then solves a weighted regression. Two shap
+    defaults are overridden here (ADR-027):
+
+    - l1_reg: shap's default "num_features(10)" keeps only the 10 strongest
+      features of each explained sample (and class) and sets every other SHAP
+      value to 0. With bag features (hundreds of columns) this hides most of the
+      model's use of the data and biases the feature-group sums (ADR-025).
+      l1_reg=False estimates every feature.
+    - Seed: shap draws its coalitions from numpy's global random generator and
+      has no seed argument. The global generator is seeded here from seed_parts,
+      then restored, so the same run gives the same SHAP values and the rest of
+      the program sees the generator unchanged.
+
+    TreeExplainer and LinearExplainer are exact and deterministic: called as is.
+
+    Arguments:
+        explainer:       A fitted shap explainer.
+        explainer_type:  "TreeExplainer", "LinearExplainer" or "KernelExplainer".
+        rows_to_explain: Feature matrix of the samples to explain.
+        seed_parts:      Integers combined into the seed, e.g. [random_state, fold_index].
+
+    Returns:
+        Raw output of explainer.shap_values() (array or list of arrays).
+    """
+    if explainer_type != "KernelExplainer":
+        return explainer.shap_values(rows_to_explain)
+    # SeedSequence turns the parts into one well-mixed 32-bit seed (accepted by np.random.seed).
+    seed = int(np.random.SeedSequence([int(part) for part in seed_parts]).generate_state(1)[0])
+    saved_state = np.random.get_state()
+    np.random.seed(seed)
+    try:
+        return explainer.shap_values(rows_to_explain, l1_reg=False)
+    finally:
+        np.random.set_state(saved_state)
+
+
 def _print_labelled_paragraph(label: str, text: str, label_width: int = 18) -> None:
     """
     Print "label : text" with the text wrapped and aligned under its first line.
@@ -1863,7 +1910,9 @@ def _describe_logo_shap_samples(
             "fold, drawn at random without replacement (seed = [random_state="
             f"{ml_config['random_state']}, fold index]); background = "
             f"{_LOGO_KERNEL_SHAP_BACKGROUND_SIZE} training samples drawn at random. "
-            f"{n_samples_explained} samples explained in total."
+            f"{n_samples_explained} samples explained in total. Every feature is estimated "
+            "(no l1 feature selection) and the coalition sampling is seeded with "
+            f"[random_state={ml_config['random_state']}, fold index] (ADR-027)."
         )
     else:
         explained_lines.append(
@@ -1919,7 +1968,8 @@ def _describe_standard_cv_shap_samples(
         n_explained = min(_STANDARD_CV_KERNEL_SHAP_MAX_TEST_SAMPLES, n_test_samples)
         explained_lines.append(
             f"KernelExplainer: background = {_STANDARD_CV_KERNEL_SHAP_BACKGROUND_SIZE} "
-            "training samples drawn at random."
+            "training samples drawn at random. Every feature is estimated (no l1 feature "
+            "selection) and the coalition sampling is seeded with random_state (ADR-027)."
         )
     if n_explained < n_test_samples:
         explained_lines.append(
@@ -2309,7 +2359,12 @@ def _evaluate_logo_cv(
                     else:
                         shap_row_positions = np.arange(X_test_fold.shape[0])
                     X_test_fold_shap = X_test_fold[shap_row_positions]
-                    fold_shap_raw = fold_explainer.shap_values(X_test_fold_shap)
+                    fold_shap_raw = _compute_shap_values(
+                        fold_explainer,
+                        fold_explainer_type,
+                        X_test_fold_shap,
+                        seed_parts=[random_state, fold_index],
+                    )
                 fold_importance = _normalize_shap_to_importance(
                     fold_shap_raw, n_features=feature_matrix.shape[1]
                 )
@@ -3153,7 +3208,9 @@ def _run_shap(
         if test_labels is not None:
             test_labels = test_labels[:n_explained]
 
-    shap_values = explainer.shap_values(X_test)
+    shap_values = _compute_shap_values(
+        explainer, explainer_type, X_test, seed_parts=[ml_config.get("random_state", 0)]
+    )
 
     # Normalise shap_values into a consistent shap_matrix and an is_multiclass flag.
     #

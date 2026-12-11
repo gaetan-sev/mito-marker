@@ -29,6 +29,9 @@ Covers:
   SHAP:
     - LOGO + KernelExplainer explains a reproducible random draw of each
       left-out fold (_sample_shap_evaluation_rows), not its first rows.
+    - KernelExplainer estimates every feature (no l1 selection to 10 features)
+      and is reproducible for a given seed, without changing numpy's global
+      random state (_compute_shap_values, ADR-027).
     - The console explains each SHAP figure (method, output, sign, samples).
     - Beeswarm, LOGO bar chart and waterfall draw the top max_display features
       only, with no "Sum of N other features" / "other features" row.
@@ -76,6 +79,7 @@ from mito_marker.analysis.ml_pipeline import (
     _build_model,
     _describe_logo_shap_samples,
     _class_display_order,
+    _compute_shap_values,
     _draw_logo_shap_beeswarm,
     _draw_shap_beeswarm,
     _draw_shap_waterfall,
@@ -808,6 +812,83 @@ class TestSampleShapEvaluationRows:
         other_seed_draw = _sample_shap_evaluation_rows(n_rows=500, max_rows=20, random_state=8, fold_index=2)
         assert not np.array_equal(reference_draw, other_fold_draw)
         assert not np.array_equal(reference_draw, other_seed_draw)
+
+
+class TestComputeShapValues:
+    """_compute_shap_values: KernelExplainer estimates every feature and is seeded (ADR-027)."""
+
+    @staticmethod
+    def _linear_kernel_explainer(n_features: int = 30):
+        """KernelExplainer on a fixed linear model in which every feature matters."""
+        shap = pytest.importorskip("shap")
+        random_generator = np.random.default_rng(0)
+        background = random_generator.normal(size=(20, n_features))
+        rows_to_explain = random_generator.normal(size=(3, n_features))
+        weights = np.linspace(1.0, 2.0, n_features)
+
+        def predict(feature_matrix: np.ndarray) -> np.ndarray:
+            return feature_matrix @ weights
+
+        return shap.KernelExplainer(predict, background), rows_to_explain
+
+    def test_every_feature_is_estimated(self):
+        explainer, rows_to_explain = self._linear_kernel_explainer(n_features=30)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            shap_values = np.asarray(_compute_shap_values(explainer, "KernelExplainer", rows_to_explain, [42, 0]))
+        non_zero_per_row = (np.abs(shap_values) > 1e-12).sum(axis=1)
+        # shap's default l1_reg ("num_features(10)") would leave at most 10 non-zero values per row.
+        assert (non_zero_per_row > 10).all(), non_zero_per_row
+
+    def test_same_seed_same_values_other_seed_other_values(self):
+        explainer, rows_to_explain = self._linear_kernel_explainer(n_features=30)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            first = np.asarray(_compute_shap_values(explainer, "KernelExplainer", rows_to_explain, [42, 1]))
+            second = np.asarray(_compute_shap_values(explainer, "KernelExplainer", rows_to_explain, [42, 1]))
+            other = np.asarray(_compute_shap_values(explainer, "KernelExplainer", rows_to_explain, [42, 2]))
+        np.testing.assert_array_equal(first, second)
+        assert not np.array_equal(first, other)
+
+    def test_global_random_state_is_restored(self):
+        explainer, rows_to_explain = self._linear_kernel_explainer(n_features=30)
+        np.random.seed(123)
+        expected_next = np.random.random(5)
+        np.random.seed(123)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            _compute_shap_values(explainer, "KernelExplainer", rows_to_explain, [42, 0])
+        np.testing.assert_array_equal(np.random.random(5), expected_next)
+
+    def test_exact_explainers_are_called_as_is(self):
+        shap = pytest.importorskip("shap")
+        random_generator = np.random.default_rng(1)
+        feature_matrix = random_generator.normal(size=(60, 5))
+        labels = (feature_matrix[:, 0] > 0).astype(int)
+        model = LogisticRegression().fit(feature_matrix, labels)
+        explainer = shap.LinearExplainer(model, feature_matrix)
+        np.testing.assert_array_equal(
+            np.asarray(_compute_shap_values(explainer, "LinearExplainer", feature_matrix[:4], [42, 0])),
+            np.asarray(explainer.shap_values(feature_matrix[:4])),
+        )
+
+    def test_logo_mlp_shap_uses_every_feature_and_is_reproducible(self):
+        pytest.importorskip("shap")
+        test_anndata = _make_test_anndata(n_obs=160, n_vars=14, n_subjects=4)
+        config = _base_regression_config()
+        config["evaluation_strategy"] = "LOGO"
+        config["compute_shap"] = True
+        config["model_name"] = "MLP"
+        config["model_params"] = {"hidden_layer_sizes": (4,), "max_iter": 50}
+        runs = []
+        for _ in range(2):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                runs.append(run_ml_analysis(test_anndata.copy(), ml_config=config))
+        first_values = np.asarray(runs[0]["logo_shap_oof_values"][0])
+        second_values = np.asarray(runs[1]["logo_shap_oof_values"][0])
+        np.testing.assert_allclose(first_values, second_values)
+        assert ((np.abs(first_values) > 1e-12).sum(axis=1) > 10).any()
 
 
 class TestLogoKernelShapRandomRows:
