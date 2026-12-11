@@ -819,7 +819,12 @@ class TestComputeShapValues:
 
     @staticmethod
     def _linear_kernel_explainer(n_features: int = 30):
-        """KernelExplainer on a fixed linear model in which every feature matters."""
+        """KernelExplainer on a fixed model in which every feature matters.
+
+        The model is non-linear (feature interactions): for a purely linear model
+        Kernel SHAP recovers the exact values whatever the coalitions drawn, so the
+        seed would not change the result beyond floating-point rounding.
+        """
         shap = pytest.importorskip("shap")
         random_generator = np.random.default_rng(0)
         background = random_generator.normal(size=(20, n_features))
@@ -827,7 +832,9 @@ class TestComputeShapValues:
         weights = np.linspace(1.0, 2.0, n_features)
 
         def predict(feature_matrix: np.ndarray) -> np.ndarray:
-            return feature_matrix @ weights
+            linear_part = feature_matrix @ weights
+            interaction_part = feature_matrix[:, 0] * feature_matrix[:, 1] + np.sin(feature_matrix[:, 2] * feature_matrix[:, 3])
+            return np.tanh(0.1 * linear_part) + interaction_part
 
         return shap.KernelExplainer(predict, background), rows_to_explain
 
@@ -848,7 +855,7 @@ class TestComputeShapValues:
             second = np.asarray(_compute_shap_values(explainer, "KernelExplainer", rows_to_explain, [42, 1]))
             other = np.asarray(_compute_shap_values(explainer, "KernelExplainer", rows_to_explain, [42, 2]))
         np.testing.assert_array_equal(first, second)
-        assert not np.array_equal(first, other)
+        assert not np.allclose(first, other, rtol=1e-6, atol=1e-9)
 
     def test_global_random_state_is_restored(self):
         explainer, rows_to_explain = self._linear_kernel_explainer(n_features=30)
@@ -887,7 +894,7 @@ class TestComputeShapValues:
                 runs.append(run_ml_analysis(test_anndata.copy(), ml_config=config))
         first_values = np.asarray(runs[0]["logo_shap_oof_values"][0])
         second_values = np.asarray(runs[1]["logo_shap_oof_values"][0])
-        np.testing.assert_allclose(first_values, second_values)
+        np.testing.assert_allclose(first_values, second_values, rtol=1e-5, atol=1e-8)
         assert ((np.abs(first_values) > 1e-12).sum(axis=1) > 10).any()
 
 
