@@ -1392,6 +1392,51 @@ not cancel out, and for a signed view of ordered classes.
 
 ---
 
+## ADR-027 — Kernel SHAP: every feature estimated, coalition sampling seeded
+
+**Date**: 2026-12-11
+**Status**: accepted
+
+**Context**: Models without an exact SHAP explainer (MLP, SVM, GaussianNB,
+KNeighbors) are explained with shap's KernelExplainer, which samples random
+coalitions of features and solves a weighted regression. Two shap 0.54 defaults
+applied: `l1_reg="num_features(10)"`, which keeps only the 10 strongest features
+of each explained sample and class and sets every other SHAP value to 0, and an
+unseeded draw from numpy's global random generator. With bag features (142 SFC
+channels × 4 statistics = 568 columns), 558 of 568 values were 0 for every
+explained bag, the feature-group sums (ADR-025) only added the 10 kept features,
+and two identical runs gave different SHAP values (seen on Fly SFC on 2026-11-20
+and in mito-marker-lab EXP-106: exactly 10 non-zero values per sample). Gaëtan
+decided on 2026-12-02 to fix both in a dedicated change.
+
+**Decision**:
+- `_compute_shap_values()` calls KernelExplainer with `l1_reg=False`: every
+  feature is estimated, with shap's default number of model evaluations
+  (`nsamples="auto"` = 2 × features + 2048).
+- The global numpy generator is seeded just before the call from
+  `[random_state, fold index]` (LOGO) or `[random_state]` (StandardCV), through
+  `np.random.SeedSequence`, and restored afterwards so the rest of the program is
+  not affected.
+- TreeExplainer and LinearExplainer are exact and deterministic: unchanged.
+- The SHAP console block states both settings.
+
+**Alternatives considered**:
+- `l1_reg="aic"` or `"bic"`: still a feature selection, with a data-dependent
+  number of features; the group sums would stay incomplete.
+- More evaluations (`nsamples`) instead of no regularisation: lowers the noise but
+  does not remove the 10-feature cut.
+- Seeding through a shap argument: shap 0.54 KernelExplainer has none.
+
+**Consequences**:
+- SHAP values of KernelExplainer models change (no longer 10 non-zero values per
+  sample); results computed before this change are not comparable value by value.
+- Without the l1 selection, many small contributions are estimated with sampling
+  noise; rankings rest on averages over many explained samples.
+- Runs are reproducible: same data, settings and random_state give the same SHAP
+  values.
+
+---
+
 ## ADR-NNN — Template for future entries
 
 Copy and fill in for each new decision:
